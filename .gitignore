@@ -1,7 +1,14 @@
 .env
 .vault.key
+.last_commit
 vps_nodes.enc
 audit_state*.json
+whitelist.json
+auth_keys_whitelist.json
+ports_baseline.json
+panic_state.json
+backup_state.json
+*.vgbackup
 venv/
 __pycache__/
 *.pyc
