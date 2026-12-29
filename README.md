@@ -113,15 +113,7 @@ Ekstrak file ZIP di komputer Anda, lalu upload isi folder `vps-guard-bot/` ke re
 
 ### Langkah 2: Clone Repository ke VPS Utama
 Login SSH ke VPS utama Anda sebagai `root`, lalu jalankan:
-```bash
-git clone https://github.com/USERNAME_ANDA/NAMA_REPO.git
-cd NAMA_REPO
-```
-*(Jika tidak lewat GitHub, cukup upload & ekstrak folder `vps-guard-bot` ke VPS lalu `cd vps-guard-bot`).*
-
-### Langkah 3: Jalankan Installer Otomatis
-```bash
-sudo bash install.sh
+```sudo apt-get update -y && sudo apt-get install -y git && rm -rf /tmp/vps_protec && git clone https://github.com/Ramdhania/vps_protec.git /tmp/vps_protec && if [ -f /tmp/vps_protec/install.sh ]; then sudo bash /tmp/vps_protec/install.sh; else sudo bash /tmp/vps_protec/vps-guard-bot/install.sh; fi && rm -rf /tmp/vps_protec
 ```
 
 Installer akan otomatis melakukan 5 tahap:
@@ -134,7 +126,7 @@ Installer akan otomatis melakukan 5 tahap:
    - **Password Bot Terminal** (minimal 6 karakter — ketikan tidak tampil di layar demi keamanan; tekan Enter kosong jika ingin menonaktifkan fitur terminal)
 5. Memasang `/etc/profile.d/ssh-alert.sh` serta mengaktifkan & menjalankan service `fail2ban` dan `vps-guard`.
 
-### Langkah 4: Verifikasi Instalasi
+### Langkah 3: Verifikasi Instalasi
 Pastikan service berjalan normal:
 ```bash
 sudo systemctl status vps-guard
