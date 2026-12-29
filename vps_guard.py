@@ -1,16 +1,14 @@
 #!/usr/bin/env python3
 """
-VPS Guard Telegram Bot v4 — Multi-VPS Edition (Audited & Hardened)
+VPS Guard Telegram Bot v5 — Multi-VPS & Anti-TAT Guard Edition
 - Modern Dashboard UI with Visual Progress Bars & In-Place Navigation
-- Multi-VPS Management via Telegram (Local + Unlimited Remote VPS via SSH Key / Password)
-- Encrypted Credential Vault (Fernet) + Auto-Delete Sensitive Chat Inputs
-- Anti-Miner, Anti-DDoS, Fail2Ban Alert, Security Audit, Bandwidth Monitor, Daily Report
-- Strict Auto-Lock VPS Terminal (1 Custom PBKDF2-SHA256 Bot Password, NOT VPS Password):
-  * Auto-locks immediately when switching VPS
-  * Auto-locks immediately when leaving Terminal / opening Dashboard or other menus
-  * Always prompts for Bot Terminal Password every time Terminal is accessed
-  * Auto-locks after inactivity timeout & locks out 10m after 3 wrong attempts
-- Unauthorized Telegram Access Alert
+- Real-Time Tencent TAT Agent Guard (Live Status, 1-Click Kill/Mask, Auto-Detect & Auto-Block Intrusion)
+- Smart IP Connection Inspector (Owner / Function + Safety Status + Vital IP Protection)
+- Active SSH User Manager with Instant Kick (Force Re-Login)
+- Built-in Self-Update Command (`/update` & `vps-guard-update`)
+- Telegram Slash Command Auto-Complete Menu (`set_my_commands`)
+- Multi-VPS Management (Local + Remote SSH Key/Password + Fernet Encrypted Vault)
+- Strict Auto-Lock VPS Terminal (1 Custom PBKDF2-SHA256 Bot Password, NOT VPS Password)
 """
 
 from __future__ import annotations
@@ -30,6 +28,8 @@ import ipaddress
 import threading
 import subprocess
 from datetime import datetime
+
+BOT_VERSION = "v5.0"
 
 # =============================================================================
 # ENV LOADER & PBKDF2 PASSWORD HASHING (Tanpa dependency pihak ketiga)
@@ -146,12 +146,13 @@ from ui_helpers import (
     QUICK_TERM_COMMANDS,
     build_dashboard_keyboard,
     build_back_refresh_keyboard,
+    build_tat_keyboard,
     build_terminal_keyboard,
     build_vps_list_keyboard,
     build_vps_manage_keyboard,
     build_vps_detail_keyboard,
 )
-from vps_manager import MultiVPSManager
+from vps_manager import MultiVPSManager, inspect_tat_log_line, KNOWN_ATTACKER_IPS
 
 load_env(ENV_PATH)
 
@@ -171,9 +172,13 @@ CPU_THRESHOLD = float(os.getenv("CPU_THRESHOLD", "85.0"))
 CONN_THRESHOLD = int(os.getenv("CONN_THRESHOLD", "100"))
 BW_THRESHOLD_MBPS = float(os.getenv("BW_THRESHOLD_MBPS", "150.0"))
 AUTO_BAN_DDOS = os.getenv("AUTO_BAN_DDOS", "false").lower() == "true"
+AUTO_BLOCK_TAT = os.getenv("AUTO_BLOCK_TAT", "true").lower() == "true"
 ALERT_COOLDOWN = int(os.getenv("ALERT_COOLDOWN", "300"))
 DAILY_REPORT_HOUR = int(os.getenv("DAILY_REPORT_HOUR", "8"))
 REMOTE_POLL_INTERVAL = int(os.getenv("REMOTE_POLL_INTERVAL", "30"))
+
+REPO_URL = os.getenv("REPO_URL", "https://github.com/Ramdhania/vps_protec.git").strip()
+REPO_BRANCH = os.getenv("REPO_BRANCH", "main").strip() or "main"
 
 TERMINAL_PASSWORD_HASH = os.getenv("TERMINAL_PASSWORD_HASH", "").strip()
 TERMINAL_PASSWORD = os.getenv("TERMINAL_PASSWORD", "").strip()
@@ -195,6 +200,7 @@ MINING_PORTS = {
 }
 
 FAIL2BAN_LOG = os.getenv("FAIL2BAN_LOG", "/var/log/fail2ban.log")
+TAT_LOG_FILE = os.getenv("TAT_LOG_FILE", "/usr/local/qcloud/tat_agent/log/tat_agent.log")
 
 logging.basicConfig(
     level=logging.INFO,
@@ -213,8 +219,10 @@ last_cpu_alert = {}
 last_bw_alert = {}
 last_ddos_alert = {}
 last_miner_port_alert = {}
+last_tat_alert = {}
 last_stranger_alert = {}
 ban_history_timestamps = []
+tat_status_cache = {}  # node_id -> (timestamp, status_dict)
 
 _now_boot = datetime.now()
 last_daily_report_date = _now_boot.strftime("%Y-%m-%d") if _now_boot.hour >= DAILY_REPORT_HOUR else ""
@@ -235,10 +243,40 @@ add_vps_wizard = {
 
 
 # =============================================================================
+# REGISTER SLASH COMMAND MENU (Muncul otomatis saat user ketik `/`)
+# =============================================================================
+def register_bot_commands():
+    commands = [
+        types.BotCommand("start", "Buka Dashboard Utama VPS Guard"),
+        types.BotCommand("menu", "Tampilkan Menu Tombol Interaktif"),
+        types.BotCommand("status", "Cek CPU, RAM, Disk & Uptime"),
+        types.BotCommand("tat", "Status Live & Proteksi TAT Agent"),
+        types.BotCommand("top", "Top 5 Proses CPU (Deteksi Miner)"),
+        types.BotCommand("net", "Monitor Traffic Bandwidth Real-Time"),
+        types.BotCommand("conn", "Daftar Koneksi IP & Status Keamanan"),
+        types.BotCommand("who", "Cek User Login SSH & Tombol Kick"),
+        types.BotCommand("services", "Cek Status Service Penting"),
+        types.BotCommand("audit", "Audit File Sensitif (SHA-256)"),
+        types.BotCommand("vps", "Kelola Multi-VPS (Tambah / Pindah)"),
+        types.BotCommand("term", "Buka Terminal VPS (Password Bot)"),
+        types.BotCommand("lock", "Kunci Sesi Terminal Sekarang"),
+        types.BotCommand("update", "Update Bot Terbaru dari GitHub"),
+        types.BotCommand("reboot", "Reboot Darurat VPS"),
+        types.BotCommand("ban", "Blokir IP via UFW (/ban IP)"),
+        types.BotCommand("unban", "Buka Blokir IP (/unban IP)"),
+        types.BotCommand("kill", "Matikan Proses (/kill PID)"),
+    ]
+    try:
+        bot.set_my_commands(commands)
+        logger.info(f"Berhasil mendaftarkan {len(commands)} menu slash command Telegram.")
+    except Exception as e:
+        logger.warning(f"Gagal mendaftarkan menu command Telegram: {e}")
+
+
+# =============================================================================
 # HELPER UTILITIES
 # =============================================================================
 def lock_terminal_session():
-    """Mengunci sesi terminal secara instan."""
     with state_lock:
         term_state["awaiting_pw"] = False
         term_state["mode_active"] = False
@@ -247,7 +285,6 @@ def lock_terminal_session():
 
 
 def reset_wizards(lock_terminal: bool = True):
-    """Mereset wizard aktif dan otomatis mengunci sesi terminal."""
     with state_lock:
         add_vps_wizard["step"] = None
         add_vps_wizard["data"] = {}
@@ -263,6 +300,21 @@ def _extract_valid_ip(candidate: str) -> str | None:
         return str(ipaddress.ip_address(candidate.strip()))
     except ValueError:
         return None
+
+
+def get_cached_tat_status(node: dict, force_live: bool = False) -> dict:
+    nid = node["id"]
+    now = time.time()
+    ttl = 3.0 if node["type"] == "local" else 15.0
+    if not force_live:
+        with state_lock:
+            cached = tat_status_cache.get(nid)
+            if cached and (now - cached[0]) < ttl:
+                return cached[1]
+    st = manager.get_tat_status(node)
+    with state_lock:
+        tat_status_cache[nid] = (now, st)
+    return st
 
 
 def notify_stranger(user, action_desc: str):
@@ -386,6 +438,78 @@ def fmt_uptime(sec: int) -> str:
 
 
 # =============================================================================
+# TAT INTRUSION AUTO-BLOCK HANDLER
+# =============================================================================
+def handle_tat_intrusion(node: dict, reason: str, task_id: str = "-", ips: list = None, snippet: str = ""):
+    """
+    Saat terdeteksi akses root / task baru lewat tat_agent:
+    1. Langsung matikan & mask tat_agent (jika AUTO_BLOCK_TAT aktif)
+    2. Langsung blokir IP penyerang via UFW
+    3. Bersihkan artefak backdoor dj-fleet / svc-cache jika terlanjur tertulis
+    4. Kirim alert prioritas tinggi ke Telegram
+    """
+    nid = node["id"]
+    now = time.time()
+    akey = f"{nid}:{task_id}:{reason[:24]}"
+    with state_lock:
+        if now - last_tat_alert.get(akey, 0) < 60:
+            return
+        last_tat_alert[akey] = now
+
+    actions = []
+    banned_ips = []
+    target_ips = list(ips or [])
+
+    if AUTO_BLOCK_TAT:
+        ok_kill, msg_kill = manager.kill_and_mask_tat(node)
+        actions.append(f"{'✅' if ok_kill else '⚠️'} {msg_kill}")
+
+        for ip in target_ips:
+            ok_b, _ = manager.ufw_ban(node, ip)
+            if ok_b:
+                record_ban_event()
+                banned_ips.append(ip)
+        if banned_ips:
+            actions.append(f"🚫 Auto-Ban UFW IP penyerang: <code>{esc(', '.join(banned_ips))}</code>")
+
+        st = get_cached_tat_status(node, force_live=True)
+        if st.get("artifacts"):
+            ok_c, msg_c = manager.clean_tat_artifacts(node)
+            actions.append(f"{'🧹' if ok_c else '⚠️'} {msg_c}")
+    else:
+        actions.append("⚠️ Mode Auto-Block TAT sedang OFF. Klik tombol di bawah untuk mematikan manual!")
+
+    body_lines = [
+        f"• <b>Server:</b> <code>{esc(node['name'])}</code>",
+        f"• <b>Deteksi:</b> {esc(reason)}",
+        f"• <b>Task ID:</b> <code>{esc(task_id)}</code>",
+    ]
+    if target_ips:
+        body_lines.append(f"• <b>IP Terdeteksi:</b> <code>{esc(', '.join(target_ips))}</code>")
+    if snippet:
+        body_lines.append(f"\n<b>Cuplikan Log / Perintah:</b>\n<pre>{esc(snippet[:600])}</pre>")
+    body_lines.append("\n<b>Tindakan Otomatis:</b>\n" + "\n".join(actions))
+
+    kb = types.InlineKeyboardMarkup(row_width=2)
+    kb.add(
+        types.InlineKeyboardButton("🛑 Matikan & Mask TAT", callback_data=f"tat:kill:{nid}"),
+        types.InlineKeyboardButton("🧹 Bersihkan Backdoor", callback_data=f"tat:clean:{nid}"),
+    )
+    kb.add(
+        types.InlineKeyboardButton("🛡️ Panel TAT Guard", callback_data="m:tat"),
+        types.InlineKeyboardButton("🔍 Audit File", callback_data="m:audit"),
+    )
+
+    card = format_card(
+        f"🚨 SERANGAN AKSES ROOT TAT_AGENT — {esc(node['name'])}",
+        "Auto-Proteksi Anti-TAT Terpicu!",
+        "\n".join(body_lines),
+        datetime.now().strftime("⏱️ %d %b %Y • %H:%M:%S"),
+    )
+    safe_send(card, reply_markup=kb)
+
+
+# =============================================================================
 # SCREEN BUILDERS (MODERN DASHBOARD VIEWS)
 # =============================================================================
 def get_dashboard_view() -> tuple[str, types.InlineKeyboardMarkup]:
@@ -395,21 +519,64 @@ def get_dashboard_view() -> tuple[str, types.InlineKeyboardMarkup]:
     unlocked = is_terminal_unlocked(active["id"])
     term_status = "🔓 Terbuka" if unlocked else "🔒 Terkunci (Wajib Password)"
 
+    tat_st = get_cached_tat_status(active, force_live=False)
+    auto_tat = "ON ✅" if AUTO_BLOCK_TAT else "OFF ❌"
+
     body = (
         f"• <b>Server Aktif:</b> <code>{esc(active['name'])}</code>\n"
         f"• <b>Koneksi:</b> <code>{esc(mode_tag)}</code>\n"
         f"• <b>Total Server:</b> <code>{len(nodes)} VPS</code> terhubung\n"
+        f"• <b>TAT Agent (Live):</b> {tat_st['badge']}  <i>(Auto-Block: {auto_tat})</i>\n"
         f"• <b>Terminal Bot:</b> {term_status}\n"
         f"• <b>Blokir (24j):</b> <code>{get_bans_last_24h()} IP</code>\n\n"
-        f"<blockquote>💡 Pilih menu di bawah untuk memantau server aktif, atau klik <b>Server</b> untuk pindah / tambah VPS. Terminal otomatis mengunci setiap kali keluar atau pindah VPS.</blockquote>"
+        f"<blockquote>💡 Pilih menu di bawah untuk memantau server aktif. Ketik <code>/</code> untuk melihat daftar cepat semua perintah.</blockquote>"
     )
     text = format_card(
-        "🛡️ VPS GUARD PRO  •  v4.0",
-        "Multi-VPS Security & Monitoring Console",
+        f"🛡️ VPS GUARD PRO  •  {BOT_VERSION}",
+        "Multi-VPS Security & Anti-TAT Console",
         body,
         datetime.now().strftime("⏱️ %d %b %Y • %H:%M"),
     )
-    kb = build_dashboard_keyboard(active["name"], len(nodes), unlocked)
+    kb = build_dashboard_keyboard(active["name"], len(nodes), unlocked, tat_st["badge"])
+    return text, kb
+
+
+def get_tat_view(node: dict) -> tuple[str, types.InlineKeyboardMarkup]:
+    st = get_cached_tat_status(node, force_live=True)
+    pids_str = ", ".join(st["pids"]) if st["pids"] else "Tidak ada"
+    auto_str = "🟢 AKTIF (Otomatis kill/mask & ban IP jika ada akses TAT)" if AUTO_BLOCK_TAT else "🔴 NONAKTIF"
+
+    lines = [
+        f"• <b>Status Live:</b> <b>{st['status_text']}</b>",
+        f"• <b>Systemd Active:</b> <code>{esc(st['active_str'])}</code>",
+        f"• <b>Systemd Enabled:</b> <code>{esc(st['enabled_str'])}</code>",
+        f"• <b>PID Berjalan:</b> <code>{esc(pids_str)}</code>",
+        f"• <b>Task Terakhir di Log:</b> <code>{esc(st['last_task'])}</code>",
+        f"• <b>Auto-Block Serangan:</b> {auto_str}",
+    ]
+
+    if st["artifacts"]:
+        art_list = "\n".join(f"  ⚠️ <code>{esc(a)}</code>" for a in st["artifacts"])
+        lines.append(f"\n<b>🚨 Artefak Backdoor Terdeteksi:</b>\n{art_list}")
+    else:
+        lines.append("\n✅ <b>Cek Backdoor TAT:</b> Bersih (tidak ada <code>dj-fleet</code>, <code>00-000-dj.conf</code>, atau <code>svc-cache</code>).")
+
+    if st["is_active"]:
+        lines.append("\n<blockquote>⚠️ <b>PERINGATAN:</b> <code>tat_agent</code> masih aktif! Klik tombol <b>🛑 Matikan & Mask tat_agent</b> di bawah sekarang untuk menutup celah eksekusi root jarak jauh.</blockquote>")
+
+    text = format_card(
+        f"🛡️ TAT AGENT GUARD (LIVE) — {esc(node['name'])}",
+        "Proteksi Anti-Backdoor Tencent Cloud TAT API",
+        "\n".join(lines),
+        datetime.now().strftime("Live check %H:%M:%S"),
+    )
+    kb = build_tat_keyboard(
+        node_id=node["id"],
+        is_active=st["is_active"],
+        is_masked=st["is_masked"],
+        has_artifacts=bool(st["artifacts"]),
+        auto_block=AUTO_BLOCK_TAT,
+    )
     return text, kb
 
 
@@ -423,6 +590,7 @@ def get_status_view(node: dict) -> tuple[str, types.InlineKeyboardMarkup]:
         )
         return text, build_back_refresh_keyboard("m:status")
 
+    tat_st = get_cached_tat_status(node, force_live=False)
     body = (
         f"<b>⚡ CPU Usage</b>\n"
         f"{progress_bar(st['cpu'])}\n"
@@ -435,6 +603,7 @@ def get_status_view(node: dict) -> tuple[str, types.InlineKeyboardMarkup]:
         f"<i>Terpakai:</i> <code>{st['disk_used_gb']} GB / {st['disk_total_gb']} GB</code>\n\n"
         f"• <b>Hostname:</b> <code>{esc(st['hostname'])}</code>\n"
         f"• <b>Uptime:</b> <code>{fmt_uptime(st['uptime_sec'])}</code>\n"
+        f"• <b>TAT Agent:</b> {tat_st['badge']}\n"
         f"• <b>IP Diblokir (24j):</b> <code>{get_bans_last_24h()}</code>"
     )
     text = format_card(
@@ -506,31 +675,36 @@ def get_bandwidth_view(node: dict) -> tuple[str, types.InlineKeyboardMarkup]:
 
 def get_connections_view(node: dict) -> tuple[str, types.InlineKeyboardMarkup]:
     try:
-        top_ips, mining_hits = manager.get_connections(node, MINING_PORTS)
+        detailed, mining_hits = manager.get_connections_detailed(node, MINING_PORTS, CONN_THRESHOLD)
     except Exception as e:
         return format_card("🔌 KONEKSI IP", esc(node["name"]), f"❌ Error: <code>{esc(e)}</code>"), build_back_refresh_keyboard("m:conn")
 
-    if not top_ips:
+    if not detailed:
         body = "✅ Tidak ada koneksi eksternal aktif saat ini."
     else:
-        lines = []
-        for idx, (ip, cnt) in enumerate(top_ips, 1):
-            warn = " 🚨" if cnt >= CONN_THRESHOLD else ""
-            lines.append(f"<b>{idx}.</b> <code>{esc(ip)}</code>  —  <b>{cnt}</b> koneksi{warn}")
-        body = "\n".join(lines)
+        blocks = []
+        for idx, item in enumerate(detailed, 1):
+            blocks.append(
+                f"<b>{idx}.</b> <code>{esc(item['ip'])}</code>  —  <b>{item['count']}</b> koneksi\n"
+                f"   • <b>Pemilik / Fungsi:</b> {esc(item['owner'])}\n"
+                f"   • <b>Status:</b> {item['status']}"
+            )
+        body = "\n\n".join(blocks)
 
     if mining_hits:
         body += f"\n\n<blockquote>⛏️ <b>Terdeteksi {len(mining_hits)} koneksi ke port mining!</b></blockquote>"
 
     text = format_card(
         f"🔌 TOP KONEKSI AKTIF — {esc(node['name'])}",
-        f"Ambang batas flood: {CONN_THRESHOLD} koneksi/IP",
+        f"Analisis Pemilik & Keamanan • Batas flood: {CONN_THRESHOLD} koneksi/IP",
         body,
+        "IP vital (Telegram / Cloud Internal) dilindungi agar tidak ter-ban.",
     )
     kb = types.InlineKeyboardMarkup(row_width=2)
+    bannable = [item for item in detailed if not item["vital"]]
     btns = [
-        types.InlineKeyboardButton(f"🚫 Ban {ip}", callback_data=f"b:{node['id']}:{ip}")
-        for ip, _ in top_ips[:4]
+        types.InlineKeyboardButton(f"🚫 Ban {item['ip']}", callback_data=f"b:{node['id']}:{item['ip']}")
+        for item in bannable[:6]
     ]
     if btns:
         kb.add(*btns)
@@ -543,15 +717,52 @@ def get_connections_view(node: dict) -> tuple[str, types.InlineKeyboardMarkup]:
 
 def get_who_view(node: dict) -> tuple[str, types.InlineKeyboardMarkup]:
     try:
-        who_out = manager.get_who(node)
+        sessions = manager.get_ssh_sessions(node)
     except Exception as e:
-        who_out = f"Error: {e}"
+        return format_card("👤 USER SSH", esc(node["name"]), f"❌ Error: <code>{esc(e)}</code>"), build_back_refresh_keyboard("m:who")
+
+    if not sessions:
+        body = "✅ Tidak ada sesi login SSH aktif saat ini."
+    else:
+        lines = []
+        for idx, s in enumerate(sessions, 1):
+            pid_info = f" • PID <code>{s['pid']}</code>" if s["pid"] else ""
+            lines.append(
+                f"<b>{idx}.</b> <code>{esc(s['user'])}</code> @ <code>{esc(s['tty'])}</code>{pid_info}\n"
+                f"   • <b>IP Asal:</b> <code>{esc(s['ip'])}</code>\n"
+                f"   • <b>Login:</b> <code>{esc(s['time'])}</code>"
+            )
+        body = "\n\n".join(lines)
+        body += "\n\n<blockquote>👢 Klik tombol <b>Kick</b> di bawah untuk memutus paksa sesi user agar wajib login ulang.</blockquote>"
+
     text = format_card(
         f"👤 SESI LOGIN SSH — {esc(node['name'])}",
-        "Daftar user yang sedang terhubung",
-        f"<pre>{esc(who_out)}</pre>",
+        f"Total sesi aktif: {len(sessions)}",
+        body,
     )
-    return text, build_back_refresh_keyboard("m:who")
+
+    kb = types.InlineKeyboardMarkup(row_width=1)
+    for s in sessions[:6]:
+        tty_safe = s["tty"].replace("/", "_")
+        ip_short = s["ip"][:16]
+        kb.add(
+            types.InlineKeyboardButton(
+                f"👢 Kick {s['user']}@{s['tty']} ({ip_short})",
+                callback_data=f"sk:{node['id']}:{tty_safe}",
+            )
+        )
+    if len(sessions) > 1:
+        kb.add(
+            types.InlineKeyboardButton(
+                f"👢 Kick Semua Sesi SSH ({len(sessions)})",
+                callback_data=f"ska:{node['id']}",
+            )
+        )
+    kb.add(
+        types.InlineKeyboardButton("🔄 Refresh", callback_data="m:who"),
+        types.InlineKeyboardButton("🏠 Dashboard", callback_data="m:home"),
+    )
+    return text, kb
 
 
 def get_services_view(node: dict) -> tuple[str, types.InlineKeyboardMarkup]:
@@ -610,6 +821,48 @@ def get_audit_view(node: dict) -> tuple[str, types.InlineKeyboardMarkup]:
         types.InlineKeyboardButton("🏠 Dashboard", callback_data="m:home"),
     )
     return text, kb
+
+
+def get_update_view() -> tuple[str, types.InlineKeyboardMarkup]:
+    body = (
+        f"• <b>Versi Saat Ini:</b> <code>{BOT_VERSION}</code>\n"
+        f"• <b>Sumber Repo:</b> <code>{esc(REPO_URL)}</code>\n"
+        f"• <b>Branch:</b> <code>{esc(REPO_BRANCH)}</code>\n\n"
+        f"<blockquote>💡 Update akan mengunduh script terbaru dari GitHub, menyinkronkan library & <code>.env</code> tanpa menghapus token/password/daftar VPS Anda, lalu me-restart bot otomatis.</blockquote>"
+    )
+    text = format_card(
+        "⬆️ UPDATE VPS GUARD BOT",
+        "Auto-Update dari GitHub Repository",
+        body,
+        "Atau jalankan di terminal VPS: vps-guard-update",
+    )
+    kb = types.InlineKeyboardMarkup(row_width=2)
+    kb.add(
+        types.InlineKeyboardButton("⬆️ Ya, Update Sekarang", callback_data="upd:confirm"),
+        types.InlineKeyboardButton("🏠 Dashboard", callback_data="m:home"),
+    )
+    return text, kb
+
+
+def trigger_self_update(chat_id: int):
+    update_script = os.path.join(BASE_DIR, "update.sh")
+    if not os.path.exists(update_script):
+        safe_send(
+            "❌ File <code>/opt/vps-guard/update.sh</code> tidak ditemukan.\n"
+            "Jalankan instalasi ulang 1 perintah dari GitHub untuk memasang modul update.",
+            reply_markup=build_back_refresh_keyboard("m:home"),
+        )
+        return
+    safe_send(
+        "⏳ <b>Proses update dimulai...</b>\n"
+        "Bot akan mengunduh versi terbaru dari GitHub dan me-restart otomatis. Tunggu ~15–30 detik hingga Dashboard baru muncul."
+    )
+    subprocess.Popen(
+        ["nohup", "/bin/bash", update_script, "--notify"],
+        stdout=open("/var/log/vps-guard-update.log", "ab"),
+        stderr=subprocess.STDOUT,
+        start_new_session=True,
+    )
 
 
 # =============================================================================
@@ -844,6 +1097,24 @@ def cmd_menu(message):
     bot.reply_to(message, text, reply_markup=kb)
 
 
+@bot.message_handler(commands=["tat"])
+def cmd_tat(message):
+    if not is_admin_msg(message):
+        return
+    reset_wizards(lock_terminal=True)
+    text, kb = get_tat_view(manager.get_active_node())
+    bot.reply_to(message, text, reply_markup=kb)
+
+
+@bot.message_handler(commands=["update"])
+def cmd_update(message):
+    if not is_admin_msg(message):
+        return
+    reset_wizards(lock_terminal=True)
+    text, kb = get_update_view()
+    bot.reply_to(message, text, reply_markup=kb)
+
+
 @bot.message_handler(commands=["vps"])
 def cmd_vps(message):
     if not is_admin_msg(message):
@@ -1015,6 +1286,7 @@ def cmd_reboot(message):
 # =============================================================================
 @bot.callback_query_handler(func=lambda call: True)
 def handle_callbacks(call):
+    global AUTO_BLOCK_TAT
     if not is_admin_call(call):
         safe_answer_callback(call.id, "⛔ Akses ditolak.", show_alert=True)
         return
@@ -1028,9 +1300,18 @@ def handle_callbacks(call):
 
     active = manager.get_active_node()
 
+    # --- Dashboard & Monitoring Menus ---
     if data == "m:home":
         text, kb = get_dashboard_view()
         render_screen(ADMIN_CHAT_ID, text, kb, msg_id)
+    elif data == "m:tat":
+        text, kb = get_tat_view(active)
+        render_screen(ADMIN_CHAT_ID, text, kb, msg_id)
+    elif data == "m:update":
+        text, kb = get_update_view()
+        render_screen(ADMIN_CHAT_ID, text, kb, msg_id)
+    elif data == "upd:confirm":
+        trigger_self_update(ADMIN_CHAT_ID)
     elif data == "m:status":
         text, kb = get_status_view(active)
         render_screen(ADMIN_CHAT_ID, text, kb, msg_id)
@@ -1067,6 +1348,84 @@ def handle_callbacks(call):
     elif data == "m:term":
         prompt_terminal_access(ADMIN_CHAT_ID, msg_id)
 
+    # --- TAT Guard Actions ---
+    elif data == "tat:toggle":
+        AUTO_BLOCK_TAT = not AUTO_BLOCK_TAT
+        update_env_key("AUTO_BLOCK_TAT", "true" if AUTO_BLOCK_TAT else "false")
+        text, kb = get_tat_view(active)
+        render_screen(ADMIN_CHAT_ID, text, kb, msg_id)
+    elif data.startswith("tat:kill:"):
+        parts = data.split(":", 2)
+        if len(parts) != 3:
+            return
+        node = manager.get_node(parts[2])
+        if not node:
+            return
+        ok, msg = manager.kill_and_mask_tat(node)
+        # Sekalian blokir IP penyerang TAT yang dikenal
+        for bad_ip in KNOWN_ATTACKER_IPS:
+            ok_b, _ = manager.ufw_ban(node, bad_ip)
+            if ok_b:
+                record_ban_event()
+        safe_send(f"{'✅' if ok else '❌'} {msg}")
+        text, kb = get_tat_view(node)
+        render_screen(ADMIN_CHAT_ID, text, kb, msg_id)
+    elif data.startswith("tat:clean:"):
+        parts = data.split(":", 2)
+        if len(parts) != 3:
+            return
+        node = manager.get_node(parts[2])
+        if not node:
+            return
+        ok, msg = manager.clean_tat_artifacts(node)
+        safe_send(f"{'🧹' if ok else '❌'} {msg}")
+        text, kb = get_tat_view(node)
+        render_screen(ADMIN_CHAT_ID, text, kb, msg_id)
+
+    # --- SSH Session Kick Actions ---
+    elif data.startswith("sk:"):
+        parts = data.split(":", 2)
+        if len(parts) != 3:
+            return
+        _, nid, tty_safe = parts
+        node = manager.get_node(nid)
+        if not node:
+            return
+        ok, msg = manager.kick_ssh_session(node, tty_safe)
+        safe_send(f"{'👢' if ok else '❌'} {msg}")
+        text, kb = get_who_view(node)
+        render_screen(ADMIN_CHAT_ID, text, kb, msg_id)
+    elif data.startswith("ska:"):
+        parts = data.split(":", 1)
+        if len(parts) != 2:
+            return
+        node = manager.get_node(parts[1])
+        if not node:
+            return
+        kb = types.InlineKeyboardMarkup(row_width=2)
+        kb.add(
+            types.InlineKeyboardButton("👢 Ya, Kick Semua", callback_data=f"skac:{node['id']}"),
+            types.InlineKeyboardButton("❌ Batal", callback_data="m:who"),
+        )
+        card = format_card(
+            "👢 KONFIRMASI KICK SEMUA SESI SSH",
+            esc(node["name"]),
+            "Semua koneksi terminal SSH aktif di server ini akan diputus paksa dan wajib login ulang.\nLanjutkan?",
+        )
+        render_screen(ADMIN_CHAT_ID, card, kb, msg_id)
+    elif data.startswith("skac:"):
+        parts = data.split(":", 1)
+        if len(parts) != 2:
+            return
+        node = manager.get_node(parts[1])
+        if not node:
+            return
+        ok, msg = manager.kick_all_ssh_sessions(node)
+        safe_send(f"{'👢' if ok else '❌'} {msg}")
+        text, kb = get_who_view(node)
+        render_screen(ADMIN_CHAT_ID, text, kb, msg_id)
+
+    # --- Multi-VPS Management ---
     elif data == "v:list":
         reset_wizards(lock_terminal=True)
         nodes = manager.list_nodes()
@@ -1216,6 +1575,7 @@ def handle_callbacks(call):
             add_vps_wizard["data"]["passphrase"] = ""
         finalize_add_vps(ADMIN_CHAT_ID)
 
+    # --- Terminal Actions ---
     elif data == "t:cancel":
         reset_wizards(lock_terminal=True)
         text, kb = get_dashboard_view()
@@ -1232,6 +1592,7 @@ def handle_callbacks(call):
         if idx_s.isdigit() and 0 <= int(idx_s) < len(QUICK_TERM_COMMANDS):
             execute_terminal_command(ADMIN_CHAT_ID, QUICK_TERM_COMMANDS[int(idx_s)][1])
 
+    # --- Quick Security Actions ---
     elif data.startswith("k:"):
         parts = data.split(":", 2)
         if len(parts) != 3:
@@ -1283,7 +1644,7 @@ def handle_callbacks(call):
 
 
 # =============================================================================
-# DOCUMENT HANDLER (UPLOAD FILE PRIVATE KEY SSH UNTUK WIZARD TAMBAH VPS)
+# DOCUMENT HANDLER (UPLOAD FILE PRIVATE KEY SSH)
 # =============================================================================
 @bot.message_handler(content_types=["document"])
 def handle_document(message):
@@ -1325,7 +1686,7 @@ def handle_document(message):
 
 
 # =============================================================================
-# FREE-TEXT HANDLER (WIZARD TAMBAH VPS, PASSWORD TERMINAL, PERINTAH TERMINAL)
+# FREE-TEXT HANDLER
 # =============================================================================
 @bot.message_handler(func=lambda m: True, content_types=["text"])
 def handle_text_messages(message):
@@ -1499,7 +1860,7 @@ def handle_text_messages(message):
 
 
 # =============================================================================
-# BACKGROUND MONITORS (ALL VPS NODES: LOCAL + REMOTE)
+# BACKGROUND MONITORS (ALL VPS NODES + REAL-TIME TAT AGENT GUARD)
 # =============================================================================
 def inspect_node_security(node: dict, cpu_streaks: dict, last_audit_map: dict):
     nid = node["id"]
@@ -1539,7 +1900,7 @@ def inspect_node_security(node: dict, cpu_streaks: dict, last_audit_map: dict):
         cpu_streaks[nid] = 0
 
     try:
-        top_ips, mining_hits = manager.get_connections(node, MINING_PORTS)
+        detailed, mining_hits = manager.get_connections_detailed(node, MINING_PORTS, CONN_THRESHOLD)
         for hit in mining_hits:
             akey = f"{nid}:{hit['ip']}:{hit['port']}"
             if now - last_miner_port_alert.get(akey, 0) > ALERT_COOLDOWN:
@@ -1557,7 +1918,10 @@ def inspect_node_security(node: dict, cpu_streaks: dict, last_audit_map: dict):
                 safe_send(card, reply_markup=kb)
                 last_miner_port_alert[akey] = now
 
-        for ip, cnt in top_ips:
+        for item in detailed:
+            if item["vital"]:
+                continue
+            ip, cnt = item["ip"], item["count"]
             dkey = f"{nid}:{ip}"
             if cnt >= CONN_THRESHOLD and (now - last_ddos_alert.get(dkey, 0) > ALERT_COOLDOWN):
                 kb = types.InlineKeyboardMarkup()
@@ -1573,12 +1937,42 @@ def inspect_node_security(node: dict, cpu_streaks: dict, last_audit_map: dict):
                 card = format_card(
                     f"🚨 INDIKASI FLOOD / DDOS — {esc(node['name'])}",
                     f"IP {esc(ip)} membuka {cnt} koneksi bersamaan",
-                    action_text,
+                    f"• <b>Pemilik / Fungsi:</b> {esc(item['owner'])}\n{action_text}",
                 )
                 safe_send(card, reply_markup=kb)
                 last_ddos_alert[dkey] = now
     except Exception as e:
         logger.debug(f"Skip conn check {node['name']}: {e}")
+
+    # Cek TAT Agent hidup kembali / artefak baru / task log remote
+    try:
+        tat_st = get_cached_tat_status(node, force_live=(node["type"] == "remote"))
+        if AUTO_BLOCK_TAT and tat_st.get("is_active"):
+            handle_tat_intrusion(
+                node,
+                reason="Proses tat_agent terdeteksi AKTIF / menyala kembali!",
+                task_id=tat_st.get("last_task", "-"),
+                snippet=f"PID aktif: {', '.join(tat_st.get('pids', [])) or 'systemd active'}",
+            )
+        elif tat_st.get("artifacts"):
+            handle_tat_intrusion(
+                node,
+                reason="Artefak backdoor TAT (dj-fleet / svc-cache) terdeteksi!",
+                task_id=tat_st.get("last_task", "-"),
+                snippet="\n".join(tat_st["artifacts"]),
+            )
+        if node["type"] == "remote":
+            new_tat_events = manager.poll_remote_tat_log(node)
+            for ev in new_tat_events:
+                handle_tat_intrusion(
+                    node,
+                    reason="Eksekusi perintah root masuk via Tencent TAT API!",
+                    task_id=ev["task_id"],
+                    ips=ev["ips"],
+                    snippet=ev["snippet"],
+                )
+    except Exception as e:
+        logger.debug(f"Skip TAT check {node['name']}: {e}")
 
     if now - last_audit_map.get(nid, 0) >= 90:
         last_audit_map[nid] = now
@@ -1668,8 +2062,9 @@ def system_monitor_loop():
                 for n in nodes:
                     st = manager.get_status(n)
                     if st.get("online"):
+                        tst = get_cached_tat_status(n, force_live=False)
                         summary_lines.append(
-                            f"🟢 <b>{esc(n['name'])}</b>\n"
+                            f"🟢 <b>{esc(n['name'])}</b> ({tst['badge']})\n"
                             f"   CPU <code>{st['cpu']:.1f}%</code> | RAM <code>{st['ram_pct']:.1f}%</code> | Disk <code>{st['disk_pct']:.1f}%</code> | Up <code>{fmt_uptime(st['uptime_sec'])}</code>"
                         )
                     else:
@@ -1686,6 +2081,42 @@ def system_monitor_loop():
         except Exception as e:
             logger.error(f"Error di system_monitor_loop: {e}")
             time.sleep(5)
+
+
+def local_tat_watcher_loop():
+    """Memantau /usr/local/qcloud/tat_agent/log/tat_agent.log lokal secara real-time."""
+    while True:
+        if not os.path.exists(TAT_LOG_FILE):
+            time.sleep(15)
+            continue
+        try:
+            with open(TAT_LOG_FILE, "r", encoding="utf-8", errors="ignore") as f:
+                f.seek(0, os.SEEK_END)
+                last_inode = os.fstat(f.fileno()).st_ino
+                while True:
+                    line = f.readline()
+                    if not line:
+                        time.sleep(1.5)
+                        try:
+                            if os.stat(TAT_LOG_FILE).st_ino != last_inode:
+                                break
+                        except FileNotFoundError:
+                            break
+                        continue
+
+                    ev = inspect_tat_log_line(line)
+                    if ev:
+                        local_node = manager.get_node("local")
+                        handle_tat_intrusion(
+                            local_node,
+                            reason="Percobaan eksekusi perintah root masuk via Tencent TAT API!",
+                            task_id=ev["task_id"],
+                            ips=ev["ips"],
+                            snippet=ev["snippet"],
+                        )
+        except Exception as e:
+            logger.error(f"Error di local_tat_watcher_loop: {e}")
+            time.sleep(10)
 
 
 def local_fail2ban_watcher_loop():
@@ -1729,12 +2160,14 @@ def local_fail2ban_watcher_loop():
 
 if __name__ == "__main__":
     manager.check_audit(manager.get_node("local"))
+    register_bot_commands()
 
     text, kb = get_dashboard_view()
     safe_send(text, reply_markup=kb)
 
     threading.Thread(target=system_monitor_loop, daemon=True).start()
+    threading.Thread(target=local_tat_watcher_loop, daemon=True).start()
     threading.Thread(target=local_fail2ban_watcher_loop, daemon=True).start()
 
-    logger.info("VPS Guard Bot v4 (Multi-VPS) berjalan...")
+    logger.info(f"VPS Guard Bot {BOT_VERSION} (Multi-VPS + Anti-TAT Guard) berjalan...")
     bot.infinity_polling(timeout=60, long_polling_timeout=30, skip_pending=True)

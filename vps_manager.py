@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """
-Multi-VPS Node Manager for VPS Guard Bot v4.
-Manages the Local VPS and unlimited Remote VPS servers over SSH (Paramiko),
-supporting both SSH Private Key (Ed25519/RSA/ECDSA + optional passphrase)
-and Password authentication, with Fernet-encrypted credential storage.
+Multi-VPS Node Manager for VPS Guard Bot v5.
+- Local & Unlimited Remote VPS over SSH (Paramiko) with Fernet-encrypted Vault
+- Smart IP Ownership & Safety Classifier (Telegram, Cloud Internal, Cloudflare, SSH, Miner, Attacker)
+- Active SSH Session Parser & Instant Session Kick (Force Re-login)
+- Real-Time Tencent Cloud TAT Agent Status, Kill/Mask, Log Inspection, & Artifact Cleaner
 """
 
 from __future__ import annotations
@@ -15,6 +16,7 @@ import html
 import json
 import time
 import shlex
+import base64
 import socket
 import hashlib
 import secrets
@@ -22,7 +24,7 @@ import logging
 import ipaddress
 import threading
 import subprocess
-from collections import Counter
+from collections import Counter, defaultdict
 
 import psutil
 
@@ -40,7 +42,92 @@ logger = logging.getLogger("vps_guard.manager")
 
 SAFE_PATH_PREFIX = 'export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"; '
 
-# 100% POSIX /bin/sh compatible remote scripts (no bashisms like <<<)
+KNOWN_ATTACKER_IPS = {
+    "43.128.92.200",
+    "43.156.140.78",
+}
+
+TELEGRAM_NETS = [
+    ipaddress.ip_network(cidr)
+    for cidr in (
+        "149.154.160.0/20",
+        "91.108.4.0/22",
+        "91.108.8.0/22",
+        "91.108.12.0/22",
+        "91.108.16.0/22",
+        "91.108.20.0/22",
+        "91.108.56.0/22",
+        "91.105.192.0/23",
+        "185.76.151.0/24",
+        "2001:b28:f23d::/48",
+        "2001:b28:f23f::/48",
+        "2001:67c:4e8::/48",
+    )
+]
+
+CLOUDFLARE_NETS = [
+    ipaddress.ip_network(cidr)
+    for cidr in (
+        "1.1.1.1/32",
+        "1.0.0.1/32",
+        "104.16.0.0/13",
+        "104.24.0.0/14",
+        "172.64.0.0/13",
+        "162.158.0.0/15",
+        "188.114.96.0/20",
+    )
+]
+
+GOOGLE_NETS = [
+    ipaddress.ip_network(cidr)
+    for cidr in (
+        "8.8.8.8/32",
+        "8.8.4.4/32",
+        "142.250.0.0/15",
+        "172.217.0.0/16",
+        "216.58.192.0/19",
+    )
+]
+
+GITHUB_NETS = [
+    ipaddress.ip_network(cidr)
+    for cidr in (
+        "140.82.112.0/20",
+        "185.199.108.0/22",
+        "192.30.252.0/22",
+    )
+]
+
+INDONESIA_ISP_NETS = [
+    (ipaddress.ip_network("140.213.0.0/16"), "ISP Indonesia (Indosat / Tri)"),
+    (ipaddress.ip_network("114.120.0.0/13"), "ISP Indonesia (Telkomsel)"),
+    (ipaddress.ip_network("182.0.0.0/12"), "ISP Indonesia (Telkomsel / Indosat)"),
+    (ipaddress.ip_network("112.215.0.0/16"), "ISP Indonesia (XL Axiata)"),
+    (ipaddress.ip_network("125.160.0.0/13"), "ISP Indonesia (Telkom / IndiHome)"),
+    (ipaddress.ip_network("36.64.0.0/11"), "ISP Indonesia (Telkom / IndiHome)"),
+    (ipaddress.ip_network("180.240.0.0/12"), "ISP Indonesia (Telkom / IndiHome)"),
+    (ipaddress.ip_network("103.0.0.0/8"), "Jaringan Asia-Pasifik / Indonesia (APNIC)"),
+]
+
+TAT_SUSPICIOUS_PATTERNS = (
+    "dj-fleet",
+    "00-000-dj",
+    "svc-cache",
+    "/opt/.cache-svc",
+    "authorized_keys",
+    "sshd_config",
+    "fail2ban",
+    "ufw allow",
+    "chattr",
+    "useradd",
+    "passwd",
+    "43.128.92.200",
+    "43.156.140.78",
+    "xmrig",
+    "stratum",
+)
+
+# 100% POSIX /bin/sh compatible remote scripts
 REMOTE_METRICS_SCRIPT = """
 LC_ALL=C
 hostname=$(hostname 2>/dev/null || echo "unknown")
@@ -119,6 +206,78 @@ fi
 echo "root_crontab=${cron_h}|${cron_c}"
 """
 
+TAT_STATUS_SCRIPT = """
+installed=0
+if [ -d /usr/local/qcloud/tat_agent ] || systemctl list-unit-files 2>/dev/null | grep -q '^tat_agent'; then
+    installed=1
+fi
+svc_active=$(systemctl is-active tat_agent 2>/dev/null || echo "inactive")
+svc_enabled=$(systemctl is-enabled tat_agent 2>/dev/null || echo "not-found")
+pids=$(pgrep -f '/tat_agent' 2>/dev/null | tr '\n' ',' | sed 's/,$//')
+art_dj_key=0
+grep -qi 'dj-fleet' /root/.ssh/authorized_keys 2>/dev/null && art_dj_key=1
+art_dj_conf=0
+[ -f /etc/ssh/sshd_config.d/00-000-dj.conf ] && art_dj_conf=1
+art_svc_user=0
+id svc-cache >/dev/null 2>&1 && art_svc_user=1
+art_cache_dir=0
+[ -d /opt/.cache-svc ] && art_cache_dir=1
+last_task=$(grep -oE 'invt-[A-Za-z0-9]+' /usr/local/qcloud/tat_agent/log/tat_agent.log 2>/dev/null | tail -n 1 || true)
+echo "INSTALLED=$installed"
+echo "ACTIVE=$svc_active"
+echo "ENABLED=$svc_enabled"
+echo "PIDS=$pids"
+echo "ART_DJ_KEY=$art_dj_key"
+echo "ART_DJ_CONF=$art_dj_conf"
+echo "ART_SVC_USER=$art_svc_user"
+echo "ART_CACHE_DIR=$art_cache_dir"
+echo "LAST_TASK=$last_task"
+"""
+
+TAT_KILL_MASK_SCRIPT = """
+systemctl stop tat_agent 2>/dev/null || true
+systemctl disable tat_agent 2>/dev/null || true
+systemctl mask tat_agent 2>/dev/null || true
+pkill -9 -f '/tat_agent' 2>/dev/null || true
+sleep 1
+svc_active=$(systemctl is-active tat_agent 2>/dev/null || echo "inactive")
+svc_enabled=$(systemctl is-enabled tat_agent 2>/dev/null || echo "masked")
+pids=$(pgrep -f '/tat_agent' 2>/dev/null | tr '\n' ',' | sed 's/,$//')
+echo "ACTIVE=$svc_active|ENABLED=$svc_enabled|PIDS=$pids"
+"""
+
+TAT_CLEAN_ARTIFACTS_SCRIPT = """
+cleaned=""
+if [ -f /root/.ssh/authorized_keys ] && grep -qi 'dj-fleet' /root/.ssh/authorized_keys 2>/dev/null; then
+    chattr -ia /root/.ssh/authorized_keys 2>/dev/null || true
+    grep -vi 'dj-fleet' /root/.ssh/authorized_keys > /root/.ssh/authorized_keys.tmp && mv /root/.ssh/authorized_keys.tmp /root/.ssh/authorized_keys
+    chmod 600 /root/.ssh/authorized_keys
+    cleaned="${cleaned}dj-fleet-key,"
+fi
+if [ -f /etc/ssh/sshd_config.d/00-000-dj.conf ]; then
+    chattr -ia /etc/ssh/sshd_config.d/00-000-dj.conf 2>/dev/null || true
+    rm -f /etc/ssh/sshd_config.d/00-000-dj.conf
+    systemctl reload ssh 2>/dev/null || systemctl restart ssh 2>/dev/null || true
+    cleaned="${cleaned}00-000-dj.conf,"
+fi
+if id svc-cache >/dev/null 2>&1; then
+    pkill -9 -u svc-cache 2>/dev/null || true
+    userdel -rf svc-cache 2>/dev/null || true
+    cleaned="${cleaned}user:svc-cache,"
+fi
+if [ -d /opt/.cache-svc ]; then
+    chattr -R -ia /opt/.cache-svc 2>/dev/null || true
+    rm -rf /opt/.cache-svc
+    cleaned="${cleaned}/opt/.cache-svc,"
+fi
+if [ -d /root/.cache/.ssh ]; then
+    chattr -R -ia /root/.cache/.ssh 2>/dev/null || true
+    rm -rf /root/.cache/.ssh
+    cleaned="${cleaned}/root/.cache/.ssh,"
+fi
+echo "CLEANED=${cleaned%,}"
+"""
+
 
 def _esc(text) -> str:
     return html.escape(str(text))
@@ -136,6 +295,254 @@ def _safe_int(val, default: int = 0) -> int:
         return int(float(str(val).strip()))
     except (ValueError, TypeError):
         return default
+
+
+def is_telegram_ip(ip_str: str) -> bool:
+    try:
+        ip_obj = ipaddress.ip_address(ip_str)
+    except ValueError:
+        return False
+    return any(ip_obj in net for net in TELEGRAM_NETS)
+
+
+def is_vital_ip(ip_str: str) -> bool:
+    """IP yang tidak boleh di-ban otomatis/tidak sengaja agar bot & sistem cloud tidak mati."""
+    try:
+        ip_obj = ipaddress.ip_address(ip_str)
+    except ValueError:
+        return False
+    if ip_obj.is_loopback or ip_obj.is_link_local or ip_obj.is_private:
+        return True
+    return any(ip_obj in net for net in TELEGRAM_NETS)
+
+
+def classify_ip_connection(
+    ip_str: str,
+    count: int,
+    rports: set,
+    lports: set,
+    procs: set,
+    mining_ports: set,
+    conn_threshold: int,
+) -> dict:
+    """
+    Mengembalikan pemilik/fungsi IP dan status keamanannya untuk menu 🔌 Koneksi IP.
+    """
+    proc_list = sorted(p for p in procs if p and p != "unknown")
+    proc_hint = ", ".join(proc_list[:2]) if proc_list else ""
+
+    try:
+        ip_obj = ipaddress.ip_address(ip_str)
+    except ValueError:
+        return {
+            "owner": "Alamat IP Tidak Dikenal",
+            "status": "🟡 PERIKSA",
+            "level": "warn",
+            "vital": False,
+        }
+
+    # 1. Known Attacker IP
+    if ip_str in KNOWN_ATTACKER_IPS:
+        return {
+            "owner": "IP Penyerang Dikenal (Tencent TAT / SSH)",
+            "status": "🔴 BERBAHAYA (Segera Ban!)",
+            "level": "danger",
+            "vital": False,
+        }
+
+    # 2. Mining Pool Port
+    matched_mining = sorted(p for p in rports if p in mining_ports)
+    if matched_mining:
+        p_str = ",".join(str(p) for p in matched_mining[:2])
+        suffix = f" • {proc_hint}" if proc_hint else ""
+        return {
+            "owner": f"Indikasi Pool Mining (Port {p_str}{suffix})",
+            "status": "🔴 BERBAHAYA (Miner!)",
+            "level": "danger",
+            "vital": False,
+        }
+
+    # 3. Official Telegram API
+    if any(ip_obj in net for net in TELEGRAM_NETS):
+        return {
+            "owner": "Server Resmi Telegram (api.telegram.org)",
+            "status": "🟢 AMAN (Jangan di-ban)",
+            "level": "safe",
+            "vital": True,
+        }
+
+    # 4. Internal Cloud Link-Local (Tencent / AWS / GCP metadata & agent)
+    if ip_obj.is_link_local:
+        return {
+            "owner": "Internal Cloud / Metadata VPS (Link-Local)",
+            "status": "🟢 AMAN (Sistem Internal)",
+            "level": "safe",
+            "vital": True,
+        }
+
+    # 5. Private LAN / Docker / LXC
+    if ip_obj.is_private or ip_obj.is_loopback:
+        suffix = f" ({proc_hint})" if proc_hint else ""
+        return {
+            "owner": f"Jaringan Internal / Private LAN{suffix}",
+            "status": "🟢 AMAN (Lokal/Internal)",
+            "level": "safe",
+            "vital": True,
+        }
+
+    # 6. Flood / DDoS threshold
+    if count >= conn_threshold:
+        suffix = f" ({proc_hint})" if proc_hint else ""
+        return {
+            "owner": f"Indikasi Flood / DDoS{suffix}",
+            "status": "🔴 BERBAHAYA (Flood!)",
+            "level": "danger",
+            "vital": False,
+        }
+
+    # 7. Trusted Infrastructure CIDRs (Cloudflare, Google, GitHub)
+    if any(ip_obj in net for net in CLOUDFLARE_NETS):
+        return {
+            "owner": "Cloudflare CDN / DNS",
+            "status": "🟢 AMAN",
+            "level": "safe",
+            "vital": False,
+        }
+    if any(ip_obj in net for net in GOOGLE_NETS):
+        return {
+            "owner": "Google Cloud / DNS",
+            "status": "🟢 AMAN",
+            "level": "safe",
+            "vital": False,
+        }
+    if any(ip_obj in net for net in GITHUB_NETS):
+        return {
+            "owner": "GitHub (Repository / Update)",
+            "status": "🟢 AMAN",
+            "level": "safe",
+            "vital": False,
+        }
+
+    # 8. Deteksi ISP Indonesia jika cocok
+    isp_label = ""
+    for net, label in INDONESIA_ISP_NETS:
+        if ip_obj in net:
+            isp_label = label
+            break
+
+    # 9. SSH Session (sshd / port 22)
+    if "sshd" in procs or 22 in lports:
+        owner = f"Sesi SSH — {isp_label}" if isp_label else "Sesi Login SSH (sshd)"
+        return {
+            "owner": owner,
+            "status": "🟡 PERIKSA (Pastikan IP Anda)",
+            "level": "warn",
+            "vital": False,
+        }
+
+    # 10. System NTP / APT Update
+    if 123 in rports or any(p in procs for p in ("systemd-timesyn", "apt", "apt-get", "unattended-upgr")):
+        return {
+            "owner": f"Update Sistem / NTP ({proc_hint or 'sistem'})",
+            "status": "🟢 AMAN",
+            "level": "safe",
+            "vital": False,
+        }
+
+    # 11. Layanan VPN / Web / Aplikasi
+    service_procs = [p for p in proc_list if any(k in p.lower() for k in ("xray", "nginx", "haproxy", "dropbear", "dnstt", "zivpn", "openvpn", "wireguard", "python", "node"))]
+    if service_procs:
+        svc_str = ", ".join(service_procs[:2])
+        owner = f"{isp_label} ({svc_str})" if isp_label else f"Klien Layanan ({svc_str})"
+        return {
+            "owner": owner,
+            "status": "🟡 PERIKSA (Traffic Klien/App)",
+            "level": "warn",
+            "vital": False,
+        }
+
+    # 12. Koneksi Eksternal Umum
+    port_hint = f"Port {next(iter(rports))}" if rports else ""
+    if isp_label:
+        owner = f"{isp_label}" + (f" ({proc_hint or port_hint})" if (proc_hint or port_hint) else "")
+    else:
+        detail = proc_hint or port_hint or "Eksternal"
+        owner = f"Koneksi Eksternal ({detail})"
+
+    return {
+        "owner": owner,
+        "status": "🟡 PERIKSA (Cek jika asing)",
+        "level": "warn",
+        "vital": False,
+    }
+
+
+def inspect_tat_log_line(line: str) -> dict | None:
+    """
+    Memeriksa baris log tat_agent.log untuk mendeteksi task eksekusi baru atau payload mencurigakan.
+    Termasuk decode otomatis payload base64 di dalam log TAT.
+    """
+    if not line or not line.strip():
+        return None
+    low = line.lower()
+
+    # Hanya periksa baris terkait task / eksekusi / perintah TAT
+    is_task_line = any(
+        k in line
+        for k in (
+            "invt-",
+            "InvocationTaskId",
+            "KickTask",
+            "RunCommand",
+            "on_report",
+            "Command",
+            "Content",
+        )
+    )
+    if not is_task_line:
+        return None
+
+    # Abaikan baris upload log biasa yang tidak membawa indikasi baru jika hanya status kosong
+    decoded_snippets = []
+    # Cari string base64 panjang (minimal 20 char) di dalam JSON/log
+    for b64_cand in re.findall(r'"([A-Za-z0-9+/]{20,}={0,2})"', line):
+        try:
+            raw = base64.b64decode(b64_cand, validate=True)
+            txt = raw.decode("utf-8", errors="ignore").strip()
+            if txt and sum(32 <= ord(c) <= 126 or c in "\r\n\t" for c in txt) / max(1, len(txt)) > 0.75:
+                decoded_snippets.append(txt)
+        except Exception:
+            continue
+
+    combined = line + "\n" + "\n".join(decoded_snippets)
+    combined_low = combined.lower()
+
+    matched_patterns = [pat for pat in TAT_SUSPICIOUS_PATTERNS if pat in combined_low]
+    is_new_exec = any(k in line for k in ("KickTask", "RunCommand", "start task", "task:`invt-", "InvocationTaskId"))
+
+    if not matched_patterns and not is_new_exec:
+        return None
+
+    # Ekstrak task ID & semua IPv4 eksternal yang muncul di log/decoded payload
+    m_task = re.search(r"(invt-[A-Za-z0-9]+)", combined)
+    task_id = m_task.group(1) if m_task else "unknown"
+
+    found_ips = []
+    for ip_cand in re.findall(r"\b(?:\d{1,3}\.){3}\d{1,3}\b", combined):
+        try:
+            ip_obj = ipaddress.ip_address(ip_cand)
+            if not is_vital_ip(str(ip_obj)) and str(ip_obj) not in found_ips:
+                found_ips.append(str(ip_obj))
+        except ValueError:
+            continue
+
+    snippet = (decoded_snippets[0] if decoded_snippets else line.strip())[:300]
+    return {
+        "task_id": task_id,
+        "matched": matched_patterns,
+        "ips": found_ips,
+        "snippet": snippet,
+    }
 
 
 def _load_pkey(key_text: str, passphrase: str = ""):
@@ -220,6 +627,7 @@ class MultiVPSManager:
         self._active_node_id = "local"
         self._cwds = {"local": os.path.expanduser("~")}
         self._f2b_last_lines = {}
+        self._tat_last_tasks = {}
 
     def _local_node(self) -> dict:
         return {
@@ -323,8 +731,12 @@ class MultiVPSManager:
                 self._active_node_id = "local"
             self._cwds.pop(node_id, None)
             self._f2b_last_lines.pop(node_id, None)
+            self._tat_last_tasks.pop(node_id, None)
         return True
 
+    # -------------------------------------------------------------------------
+    # SSH CONNECTION & EXECUTION
+    # -------------------------------------------------------------------------
     def _open_ssh(self, node: dict, timeout: int = 10):
         if paramiko is None:
             raise RuntimeError("Paramiko belum terpasang.")
@@ -397,6 +809,9 @@ class MultiVPSManager:
         finally:
             client.close()
 
+    # -------------------------------------------------------------------------
+    # NODE METRICS & OPERATIONS
+    # -------------------------------------------------------------------------
     def get_status(self, node: dict) -> dict:
         if node["type"] == "local":
             cpu = psutil.cpu_percent(interval=1)
@@ -511,8 +926,21 @@ class MultiVPSManager:
             "total_tx_gb": tx2 / (1024**3),
         }
 
-    def get_connections(self, node: dict, mining_ports: set) -> tuple[list, list]:
-        remote_ips = []
+    def get_connections_detailed(
+        self,
+        node: dict,
+        mining_ports: set,
+        conn_threshold: int = 100,
+    ) -> tuple[list, list]:
+        """
+        Mengembalikan:
+        - detailed_ips: list dict {ip, count, owner, status, level, vital, procs, rports, lports}
+        - mining_hits: list dict {ip, port, pid, name}
+        """
+        ip_counts = Counter()
+        ip_rports = defaultdict(set)
+        ip_lports = defaultdict(set)
+        ip_procs = defaultdict(set)
         mining_hits = []
 
         if node["type"] == "local":
@@ -520,54 +948,71 @@ class MultiVPSManager:
                 conns = psutil.net_connections(kind="inet")
             except psutil.AccessDenied:
                 conns = []
+            pid_name_cache = {}
             for c in conns:
                 if not c.raddr:
                     continue
-                rip, rport = c.raddr.ip, c.raddr.port
+                rip = c.raddr.ip.replace("::ffff:", "")
+                rport = c.raddr.port
+                lport = c.laddr.port if c.laddr else 0
                 if rip in ("127.0.0.1", "::1"):
                     continue
-                remote_ips.append(rip)
-                if rport in mining_ports and c.status in ("ESTABLISHED", "SYN_SENT"):
-                    pid = c.pid or 0
-                    pname = "unknown"
-                    if pid:
+                ip_counts[rip] += 1
+                if rport:
+                    ip_rports[rip].add(rport)
+                if lport:
+                    ip_lports[rip].add(lport)
+                pid = c.pid or 0
+                pname = "unknown"
+                if pid:
+                    if pid not in pid_name_cache:
                         try:
-                            pname = psutil.Process(pid).name()
+                            pid_name_cache[pid] = psutil.Process(pid).name()
                         except Exception:
-                            pass
+                            pid_name_cache[pid] = "unknown"
+                    pname = pid_name_cache[pid]
+                    if pname != "unknown":
+                        ip_procs[rip].add(pname)
+                if rport in mining_ports and c.status in ("ESTABLISHED", "SYN_SENT"):
                     mining_hits.append({"ip": rip, "port": rport, "pid": pid, "name": pname})
-            return Counter(remote_ips).most_common(10), mining_hits
-
-        _, out = self.run_cmd(node, REMOTE_CONN_SCRIPT, timeout=10)
-        for raw_line in out.splitlines():
-            if raw_line.startswith("SS|"):
-                parts = raw_line[3:].split()
-                if len(parts) < 6:
-                    continue
-                state = parts[1]
-                peer = parts[5]
-                proc_col = " ".join(parts[6:]) if len(parts) >= 7 else ""
-            elif raw_line.startswith("NS|"):
-                parts = raw_line[3:].split()
-                if len(parts) < 6:
-                    continue
-                peer = parts[4]
-                if parts[0].startswith("tcp") and len(parts) >= 7:
-                    state = parts[5]
-                    proc_col = parts[6]
+        else:
+            _, out = self.run_cmd(node, REMOTE_CONN_SCRIPT, timeout=10)
+            for raw_line in out.splitlines():
+                if raw_line.startswith("SS|"):
+                    parts = raw_line[3:].split()
+                    if len(parts) < 6:
+                        continue
+                    state = parts[1]
+                    local_addr = parts[4]
+                    peer = parts[5]
+                    proc_col = " ".join(parts[6:]) if len(parts) >= 7 else ""
+                elif raw_line.startswith("NS|"):
+                    parts = raw_line[3:].split()
+                    if len(parts) < 6:
+                        continue
+                    local_addr = parts[3]
+                    peer = parts[4]
+                    if parts[0].startswith("tcp") and len(parts) >= 7:
+                        state = parts[5]
+                        proc_col = parts[6]
+                    else:
+                        state = "UNCONN"
+                        proc_col = parts[5]
                 else:
-                    state = "UNCONN"
-                    proc_col = parts[5]
-            else:
-                continue
+                    continue
 
-            if peer in ("*:*", "0.0.0.0:*", "[::]:*"):
-                continue
-            rip, rport = self._split_host_port(peer)
-            if not rip or rip in ("127.0.0.1", "::1"):
-                continue
-            remote_ips.append(rip)
-            if rport in mining_ports and state in ("ESTAB", "SYN-SENT", "ESTABLISHED", "SYN_SENT"):
+                if peer in ("*:*", "0.0.0.0:*", "[::]:*"):
+                    continue
+                rip, rport = self._split_host_port(peer)
+                _, lport = self._split_host_port(local_addr)
+                if not rip or rip in ("127.0.0.1", "::1"):
+                    continue
+                ip_counts[rip] += 1
+                if rport:
+                    ip_rports[rip].add(rport)
+                if lport:
+                    ip_lports[rip].add(lport)
+
                 pid = 0
                 pname = "unknown"
                 if "pid=" in proc_col:
@@ -582,9 +1027,37 @@ class MultiVPSManager:
                     if p_part.isdigit():
                         pid = int(p_part)
                     pname = n_part.strip() or "unknown"
-                mining_hits.append({"ip": rip, "port": rport, "pid": pid, "name": pname})
 
-        return Counter(remote_ips).most_common(10), mining_hits
+                if pname != "unknown":
+                    ip_procs[rip].add(pname)
+                if rport in mining_ports and state in ("ESTAB", "SYN-SENT", "ESTABLISHED", "SYN_SENT"):
+                    mining_hits.append({"ip": rip, "port": rport, "pid": pid, "name": pname})
+
+        detailed = []
+        for ip, cnt in ip_counts.most_common(10):
+            info = classify_ip_connection(
+                ip_str=ip,
+                count=cnt,
+                rports=ip_rports[ip],
+                lports=ip_lports[ip],
+                procs=ip_procs[ip],
+                mining_ports=mining_ports,
+                conn_threshold=conn_threshold,
+            )
+            detailed.append({
+                "ip": ip,
+                "count": cnt,
+                "owner": info["owner"],
+                "status": info["status"],
+                "level": info["level"],
+                "vital": info["vital"],
+                "procs": sorted(ip_procs[ip]),
+            })
+        return detailed, mining_hits
+
+    def get_connections(self, node: dict, mining_ports: set) -> tuple[list, list]:
+        detailed, mining_hits = self.get_connections_detailed(node, mining_ports)
+        return [(d["ip"], d["count"]) for d in detailed], mining_hits
 
     @staticmethod
     def _split_host_port(addr: str) -> tuple[str, int]:
@@ -599,10 +1072,206 @@ class MultiVPSManager:
         port = int(port_s) if port_s.isdigit() else 0
         return host, port
 
-    def get_who(self, node: dict) -> str:
-        _, out = self.run_cmd(node, "who", timeout=8)
-        return out.strip() or "Tidak ada sesi login SSH aktif."
+    # -------------------------------------------------------------------------
+    # ACTIVE SSH SESSIONS & KICK (FORCE RE-LOGIN)
+    # -------------------------------------------------------------------------
+    def get_ssh_sessions(self, node: dict) -> list:
+        """Mengembalikan daftar sesi SSH aktif dari `who -u`."""
+        _, out = self.run_cmd(node, "LC_ALL=C who -u 2>/dev/null || who 2>/dev/null", timeout=8)
+        sessions = []
+        for raw in out.splitlines():
+            line = raw.strip()
+            if not line:
+                continue
+            parts = line.split()
+            if len(parts) < 4:
+                continue
+            user = parts[0]
+            tty = parts[1]
+            # Format: user tty YYYY-MM-DD HH:MM [idle] [pid] [(ip)]
+            login_time = f"{parts[2]} {parts[3]}"
+            ip_match = re.search(r"\(([^)]+)\)", line)
+            ip_addr = ip_match.group(1).strip() if ip_match else "local"
+            pid = 0
+            # Cari angka PID di antara waktu dan (ip)
+            mid_tokens = parts[4:]
+            for tok in mid_tokens:
+                if tok.isdigit():
+                    pid = int(tok)
+                    break
+            sessions.append({
+                "user": user,
+                "tty": tty,
+                "time": login_time,
+                "pid": pid,
+                "ip": ip_addr,
+            })
+        return sessions
 
+    def kick_ssh_session(self, node: dict, tty: str) -> tuple[bool, str]:
+        """Memutus paksa sesi SSH berdasarkan TTY (misal pts/0) agar user wajib login ulang."""
+        tty_clean = tty.strip().replace("_", "/")
+        if not re.match(r"^(pts/\d+|tty[A-Za-z0-9]+)$", tty_clean):
+            return False, "Format TTY tidak valid."
+
+        cmd = (
+            f"pkill -9 -t {shlex.quote(tty_clean)} 2>/dev/null || true; "
+            f"for p in $(ps -t {shlex.quote(tty_clean)} -o pid= 2>/dev/null); do kill -9 \"$p\" 2>/dev/null || true; done; "
+            f"sleep 0.5; "
+            f"if who | awk '{{print $2}}' | grep -Fxq {shlex.quote(tty_clean)}; then echo STILL_ACTIVE; else echo KICKED; fi"
+        )
+        try:
+            _, out = self.run_cmd(node, cmd, timeout=10)
+            if "KICKED" in out:
+                return True, f"Sesi <code>{_esc(tty_clean)}</code> di <b>{_esc(node['name'])}</b> berhasil di-kick. User tersebut harus login ulang."
+            return False, f"Sesi <code>{_esc(tty_clean)}</code> masih terdeteksi aktif (coba ulangi atau matikan PID sshd)."
+        except Exception as e:
+            return False, _esc(e)
+
+    def kick_all_ssh_sessions(self, node: dict) -> tuple[bool, str]:
+        """Memutus paksa seluruh sesi PTY/SSH aktif di server target."""
+        sessions = self.get_ssh_sessions(node)
+        if not sessions:
+            return True, f"Tidak ada sesi SSH aktif di <b>{_esc(node['name'])}</b>."
+        kicked = 0
+        for s in sessions:
+            tty = s["tty"]
+            if re.match(r"^(pts/\d+|tty[A-Za-z0-9]+)$", tty):
+                ok, _ = self.kick_ssh_session(node, tty)
+                if ok:
+                    kicked += 1
+        return True, f"Berhasil me-kick <b>{kicked}/{len(sessions)}</b> sesi SSH di <b>{_esc(node['name'])}</b>. Semua user harus login ulang."
+
+    # -------------------------------------------------------------------------
+    # TENCENT CLOUD TAT AGENT GUARD (LIVE STATUS, KILL/MASK, CLEAN, MONITOR)
+    # -------------------------------------------------------------------------
+    def get_tat_status(self, node: dict) -> dict:
+        try:
+            _, out = self.run_cmd(node, TAT_STATUS_SCRIPT, timeout=10)
+            kv = {}
+            for line in out.splitlines():
+                if "=" in line:
+                    k, v = line.split("=", 1)
+                    kv[k.strip()] = v.strip()
+
+            installed = kv.get("INSTALLED", "0") == "1"
+            active_str = kv.get("ACTIVE", "inactive")
+            enabled_str = kv.get("ENABLED", "not-found")
+            pids = [p for p in kv.get("PIDS", "").split(",") if p.strip().isdigit()]
+
+            is_active = (active_str == "active") or bool(pids)
+            is_masked = enabled_str == "masked"
+
+            artifacts = []
+            if kv.get("ART_DJ_KEY") == "1":
+                artifacts.append("SSH Key dj-fleet di /root/.ssh/authorized_keys")
+            if kv.get("ART_DJ_CONF") == "1":
+                artifacts.append("/etc/ssh/sshd_config.d/00-000-dj.conf")
+            if kv.get("ART_SVC_USER") == "1":
+                artifacts.append("User backdoor svc-cache")
+            if kv.get("ART_CACHE_DIR") == "1":
+                artifacts.append("Folder /opt/.cache-svc")
+
+            if not installed and not is_active and not artifacts:
+                badge = "🟢 Tidak Ada"
+                status_text = "🟢 TIDAK TERPASANG (Aman)"
+            elif is_active:
+                badge = "🔴 AKTIF!"
+                status_text = "🔴 AKTIF & RENTAN (Bisa Disusupi via TAT API!)"
+            elif is_masked:
+                badge = "🟢 Mati & Mask"
+                status_text = "🟢 MATI & TERKUNCI (MASKED — Aman)"
+            else:
+                badge = "🟡 Mati (Unmasked)"
+                status_text = "🟡 NONAKTIF (Belum di-mask)"
+
+            return {
+                "online": True,
+                "installed": installed,
+                "is_active": is_active,
+                "is_masked": is_masked,
+                "active_str": active_str,
+                "enabled_str": enabled_str,
+                "pids": pids,
+                "artifacts": artifacts,
+                "last_task": kv.get("LAST_TASK", "") or "-",
+                "badge": badge,
+                "status_text": status_text,
+            }
+        except Exception as e:
+            return {
+                "online": False,
+                "installed": False,
+                "is_active": False,
+                "is_masked": False,
+                "active_str": "error",
+                "enabled_str": "error",
+                "pids": [],
+                "artifacts": [],
+                "last_task": "-",
+                "badge": "⚪ Offline",
+                "status_text": f"⚪ Gagal cek ({e})",
+            }
+
+    def kill_and_mask_tat(self, node: dict) -> tuple[bool, str]:
+        try:
+            _, out = self.run_cmd(node, TAT_KILL_MASK_SCRIPT, timeout=12)
+            st = self.get_tat_status(node)
+            if not st["is_active"] and st["is_masked"]:
+                return True, f"<code>tat_agent</code> berhasil <b>dimatikan, dinonaktifkan, & di-mask</b> di <b>{_esc(node['name'])}</b>."
+            if not st["is_active"]:
+                return True, f"<code>tat_agent</code> sudah berhenti di <b>{_esc(node['name'])}</b> (status: <code>{_esc(st['enabled_str'])}</code>)."
+            return False, f"<code>tat_agent</code> masih terdeteksi berjalan ({_esc(out.strip())})."
+        except Exception as e:
+            return False, _esc(e)
+
+    def clean_tat_artifacts(self, node: dict) -> tuple[bool, str]:
+        try:
+            _, out = self.run_cmd(node, TAT_CLEAN_ARTIFACTS_SCRIPT, timeout=15)
+            cleaned = ""
+            for line in out.splitlines():
+                if line.startswith("CLEANED="):
+                    cleaned = line.split("=", 1)[1].strip()
+            if cleaned:
+                return True, f"Artefak backdoor TAT dibersihkan di <b>{_esc(node['name'])}</b>:\n<code>{_esc(cleaned)}</code>"
+            return True, f"Tidak ada artefak backdoor TAT (dj-fleet / svc-cache) yang ditemukan di <b>{_esc(node['name'])}</b>."
+        except Exception as e:
+            return False, _esc(e)
+
+    def poll_remote_tat_log(self, node: dict) -> list:
+        """Cek task baru di tat_agent.log pada Remote VPS."""
+        if node["type"] == "local":
+            return []
+        nid = node["id"]
+        cmd = "tail -n 30 /usr/local/qcloud/tat_agent/log/tat_agent.log 2>/dev/null || true"
+        _, out = self.run_cmd(node, cmd, timeout=8)
+        if not out.strip():
+            return []
+
+        events = []
+        seen_ids = set()
+        for line in out.splitlines():
+            ev = inspect_tat_log_line(line)
+            if ev:
+                key = f"{ev['task_id']}:{hashlib.md5(ev['snippet'].encode('utf-8', errors='ignore')).hexdigest()[:8]}"
+                seen_ids.add(key)
+                events.append((key, ev))
+
+        with self._lock:
+            if nid not in self._tat_last_tasks:
+                self._tat_last_tasks[nid] = seen_ids
+                return []
+            prev = self._tat_last_tasks[nid]
+            new_events = [ev for key, ev in events if key not in prev]
+            if new_events:
+                prev.update(seen_ids)
+                if len(prev) > 300:
+                    self._tat_last_tasks[nid] = seen_ids
+            return new_events
+
+    # -------------------------------------------------------------------------
+    # SERVICES, KILL, BAN, REBOOT, SSH HOOK, AUDIT, FAIL2BAN
+    # -------------------------------------------------------------------------
     def get_services(self, node: dict) -> list:
         results = []
         if node["type"] == "local":
@@ -652,8 +1321,8 @@ class MultiVPSManager:
             valid_ip = str(ipaddress.ip_address(ip_str))
         except ValueError:
             return False, "Format IP tidak valid."
-        if valid_ip in ("127.0.0.1", "::1"):
-            return False, "Tidak bisa memblokir localhost."
+        if is_vital_ip(valid_ip):
+            return False, f"IP <code>{_esc(valid_ip)}</code> adalah IP vital (Telegram / Localhost / Internal Cloud) dan dilindungi dari pemblokiran agar bot tidak mati."
 
         try:
             rc, out = self.run_cmd(node, f"ufw insert 1 deny from {shlex.quote(valid_ip)} to any", timeout=10)

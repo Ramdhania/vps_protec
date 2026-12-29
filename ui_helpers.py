@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Modern Telegram UI Helpers for VPS Guard Bot v4.
+Modern Telegram UI Helpers for VPS Guard Bot v5.
 Provides sleek cards, visual progress bars, status badges, and clean inline keyboards.
 """
 
@@ -55,9 +55,11 @@ def build_dashboard_keyboard(
     active_node_name: str,
     total_nodes: int,
     terminal_unlocked: bool,
+    tat_short_badge: str = "Cek Status",
 ) -> types.InlineKeyboardMarkup:
     kb = types.InlineKeyboardMarkup(row_width=2)
 
+    # Baris 1: Selector VPS
     kb.add(
         types.InlineKeyboardButton(
             f"🖥️ Server: {active_node_name} ({total_nodes} VPS) ▾",
@@ -65,6 +67,15 @@ def build_dashboard_keyboard(
         )
     )
 
+    # Baris 2: Live TAT Agent Guard
+    kb.add(
+        types.InlineKeyboardButton(
+            f"🛡️ TAT Guard  •  {tat_short_badge}",
+            callback_data="m:tat",
+        )
+    )
+
+    # Baris 3-6: Monitoring & Keamanan (simetris 2 kolom)
     kb.add(
         types.InlineKeyboardButton("📊 Status VPS", callback_data="m:status"),
         types.InlineKeyboardButton("🔥 Top Proses", callback_data="m:top"),
@@ -82,12 +93,19 @@ def build_dashboard_keyboard(
         types.InlineKeyboardButton("🔄 Reboot VPS", callback_data="m:reboot"),
     )
 
+    # Baris 7: Terminal VPS
     term_badge = "🔓 Aktif" if terminal_unlocked else "🔒 Terkunci"
     kb.add(
         types.InlineKeyboardButton(
             f"💻 Terminal VPS  •  {term_badge}",
             callback_data="m:term",
         )
+    )
+
+    # Baris 8: Update Bot & Refresh Dashboard
+    kb.add(
+        types.InlineKeyboardButton("⬆️ Update Bot", callback_data="m:update"),
+        types.InlineKeyboardButton("🔄 Refresh", callback_data="m:home"),
     )
     return kb
 
@@ -96,6 +114,41 @@ def build_back_refresh_keyboard(refresh_cb: str) -> types.InlineKeyboardMarkup:
     kb = types.InlineKeyboardMarkup(row_width=2)
     kb.add(
         types.InlineKeyboardButton("🔄 Refresh", callback_data=refresh_cb),
+        types.InlineKeyboardButton("🏠 Dashboard", callback_data="m:home"),
+    )
+    return kb
+
+
+def build_tat_keyboard(
+    node_id: str,
+    is_active: bool,
+    is_masked: bool,
+    has_artifacts: bool,
+    auto_block: bool,
+) -> types.InlineKeyboardMarkup:
+    kb = types.InlineKeyboardMarkup(row_width=2)
+
+    if is_active or not is_masked:
+        kb.add(
+            types.InlineKeyboardButton(
+                "🛑 Matikan & Mask tat_agent Sekarang",
+                callback_data=f"tat:kill:{node_id}",
+            )
+        )
+
+    if has_artifacts:
+        kb.add(
+            types.InlineKeyboardButton(
+                "🧹 Bersihkan Backdoor TAT (dj/svc-cache)",
+                callback_data=f"tat:clean:{node_id}",
+            )
+        )
+
+    auto_label = "🤖 Auto-Block TAT: ON ✅" if auto_block else "🤖 Auto-Block TAT: OFF ❌"
+    kb.add(types.InlineKeyboardButton(auto_label, callback_data="tat:toggle"))
+
+    kb.add(
+        types.InlineKeyboardButton("🔄 Refresh Live", callback_data="m:tat"),
         types.InlineKeyboardButton("🏠 Dashboard", callback_data="m:home"),
     )
     return kb

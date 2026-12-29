@@ -11,7 +11,7 @@ fi
 
 echo "=== [1/5] Install dependensi sistem ==="
 apt-get update -y
-apt-get install -y python3 python3-venv python3-pip ufw fail2ban curl
+apt-get install -y python3 python3-venv python3-pip ufw fail2ban curl git
 
 echo "=== [2/5] Menyalin file ke ${INSTALL_DIR} ==="
 mkdir -p "${INSTALL_DIR}"
@@ -20,6 +20,12 @@ cp "${SRC_DIR}/vps_manager.py" "${INSTALL_DIR}/"
 cp "${SRC_DIR}/ui_helpers.py" "${INSTALL_DIR}/"
 cp "${SRC_DIR}/requirements.txt" "${INSTALL_DIR}/"
 cp "${SRC_DIR}/.env.example" "${INSTALL_DIR}/"
+
+if [ -f "${SRC_DIR}/scripts/update.sh" ]; then
+    cp "${SRC_DIR}/scripts/update.sh" "${INSTALL_DIR}/update.sh"
+    chmod 755 "${INSTALL_DIR}/update.sh"
+    ln -sf "${INSTALL_DIR}/update.sh" /usr/local/bin/vps-guard-update
+fi
 
 echo "=== [3/5] Membuat Python virtual environment & install library ==="
 python3 -m venv "${INSTALL_DIR}/venv"
@@ -131,7 +137,8 @@ systemctl enable vps-guard
 systemctl restart vps-guard
 
 echo ""
-echo "✅ Instalasi / Upgrade VPS Guard Bot v4 (Multi-VPS) selesai!"
+echo "✅ Instalasi / Upgrade VPS Guard Bot v5 selesai!"
 echo "Cek status bot     : systemctl status vps-guard"
 echo "Cek log bot        : journalctl -u vps-guard -f"
+echo "Update cepat       : vps-guard-update  (atau /update di Telegram)"
 echo "Ganti password bot : python3 /opt/vps-guard/vps_guard.py --set-term-pass"
