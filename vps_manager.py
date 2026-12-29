@@ -206,14 +206,16 @@ fi
 echo "root_crontab=${cron_h}|${cron_c}"
 """
 
-TAT_STATUS_SCRIPT = """
+TAT_STATUS_SCRIPT = r"""
 installed=0
 if [ -d /usr/local/qcloud/tat_agent ] || systemctl list-unit-files 2>/dev/null | grep -q '^tat_agent'; then
     installed=1
 fi
-svc_active=$(systemctl is-active tat_agent 2>/dev/null || echo "inactive")
-svc_enabled=$(systemctl is-enabled tat_agent 2>/dev/null || echo "not-found")
-pids=$(pgrep -f '/tat_agent' 2>/dev/null | tr '\n' ',' | sed 's/,$//')
+svc_active=$(systemctl is-active tat_agent 2>/dev/null | head -n 1 || true)
+[ -z "$svc_active" ] && svc_active="inactive"
+svc_enabled=$(systemctl is-enabled tat_agent 2>/dev/null | head -n 1 || true)
+[ -z "$svc_enabled" ] && svc_enabled="not-found"
+pids=$(ps -eo pid=,comm= 2>/dev/null | awk '$2=="tat_agent"{print $1}' | paste -sd, - 2>/dev/null || true)
 art_dj_key=0
 grep -qi 'dj-fleet' /root/.ssh/authorized_keys 2>/dev/null && art_dj_key=1
 art_dj_conf=0
@@ -234,15 +236,17 @@ echo "ART_CACHE_DIR=$art_cache_dir"
 echo "LAST_TASK=$last_task"
 """
 
-TAT_KILL_MASK_SCRIPT = """
+TAT_KILL_MASK_SCRIPT = r"""
 systemctl stop tat_agent 2>/dev/null || true
 systemctl disable tat_agent 2>/dev/null || true
 systemctl mask tat_agent 2>/dev/null || true
-pkill -9 -f '/tat_agent' 2>/dev/null || true
+pkill -9 -x tat_agent 2>/dev/null || true
 sleep 1
-svc_active=$(systemctl is-active tat_agent 2>/dev/null || echo "inactive")
-svc_enabled=$(systemctl is-enabled tat_agent 2>/dev/null || echo "masked")
-pids=$(pgrep -f '/tat_agent' 2>/dev/null | tr '\n' ',' | sed 's/,$//')
+svc_active=$(systemctl is-active tat_agent 2>/dev/null | head -n 1 || true)
+[ -z "$svc_active" ] && svc_active="inactive"
+svc_enabled=$(systemctl is-enabled tat_agent 2>/dev/null | head -n 1 || true)
+[ -z "$svc_enabled" ] && svc_enabled="masked"
+pids=$(ps -eo pid=,comm= 2>/dev/null | awk '$2=="tat_agent"{print $1}' | paste -sd, - 2>/dev/null || true)
 echo "ACTIVE=$svc_active|ENABLED=$svc_enabled|PIDS=$pids"
 """
 
