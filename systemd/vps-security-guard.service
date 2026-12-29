@@ -1,0 +1,8 @@
+[Unit]
+Description=VPS Guard 5-Minute Security Guard (Anti-Backdoor/Miner/Malicious Cron)
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+ExecStart=/bin/bash /opt/vps-guard/security-guard.sh

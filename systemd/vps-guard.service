@@ -1,5 +1,5 @@
 [Unit]
-Description=VPS Guard Telegram Bot v5 (Multi-VPS + Anti-TAT Guard)
+Description=VPS Guard Telegram Bot v6.1 (Multi-VPS Hardened Security Suite)
 After=network-online.target
 Wants=network-online.target
 

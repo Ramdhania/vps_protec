@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import os
 import io
+import zipfile
 import re
 import html
 import json
@@ -63,6 +64,45 @@ KNOWN_MINER_PROCS = {
     "srbminer",
     "bzminer",
 }
+
+# Proses inti OS/service yang tidak pernah dimatikan oleh Auto-Kill High-CPU >= 95%
+PROTECTED_SYSTEM_PROCS = {
+    "systemd",
+    "systemd-journal",
+    "systemd-udevd",
+    "systemd-resolve",
+    "systemd-logind",
+    "systemd-timesyn",
+    "init",
+    "kthreadd",
+    "sshd",
+    "ufw",
+    "fail2ban-server",
+    "python",
+    "python3",
+    "apt",
+    "apt-get",
+    "dpkg",
+    "unattended-upgr",
+    "dockerd",
+    "containerd",
+    "mysqld",
+    "mariadbd",
+    "postgres",
+    "redis-server",
+    "cron",
+    "rsyslogd",
+    "dbus-daemon",
+}
+
+
+def is_protected_system_proc(proc_name: str) -> bool:
+    if not proc_name:
+        return True
+    p = proc_name.strip().lower()
+    if not p or p == "unknown":
+        return True
+    return p in PROTECTED_SYSTEM_PROCS or p.startswith("kworker") or p.startswith("ksoftirqd")
 
 
 def proc_matches_whitelist(proc_name: str, whitelist_procs: set) -> bool:
@@ -214,6 +254,10 @@ tx2=${2:-0}
 echo "$rx1 $tx1 $rx2 $tx2"
 """
 
+REMOTE_BW_RAW_SCRIPT = """
+awk 'NR>2 && $1 !~ /^lo:/ {rx+=$2; tx+=$10} END {printf "%.0f %.0f\\n", rx, tx}' /proc/net/dev
+"""
+
 REMOTE_CONN_SCRIPT = """
 if command -v ss >/dev/null 2>&1; then
     ss -ntlpH 2>/dev/null | awk '{print "LS|"$4}'
@@ -235,6 +279,21 @@ hash_file() {
         echo "MISSING|0"
     fi
 }
+hash_dir_files() {
+    d="$1"
+    if [ -d "$d" ]; then
+        list=$(find "$d" -maxdepth 1 -type f 2>/dev/null | LC_ALL=C sort)
+        if [ -z "$list" ]; then
+            echo "EMPTY|0"
+        else
+            cnt=$(printf '%s\\n' "$list" | wc -l)
+            h=$(printf '%s\\n' "$list" | while IFS= read -r f; do sha256sum "$f" 2>/dev/null; done | sha256sum | awk '{print $1}')
+            echo "${h}|${cnt}"
+        fi
+    else
+        echo "MISSING|0"
+    fi
+}
 echo "root_authorized_keys=$(hash_file /root/.ssh/authorized_keys)"
 echo "etc_passwd=$(hash_file /etc/passwd)"
 echo "etc_crontab=$(hash_file /etc/crontab)"
@@ -246,6 +305,22 @@ else
     cron_c=$(printf '%s\\n' "$cron_out" | grep -Ev '^[[:space:]]*(#|$)' | wc -l)
 fi
 echo "root_crontab=${cron_h}|${cron_c}"
+# Perluasan Persistence Audit v6.0
+sshd_h=$( ( [ -f /etc/ssh/sshd_config ] && sha256sum /etc/ssh/sshd_config 2>/dev/null; [ -d /etc/ssh/sshd_config.d ] && find /etc/ssh/sshd_config.d -maxdepth 1 -type f 2>/dev/null | LC_ALL=C sort | while IFS= read -r f; do sha256sum "$f" 2>/dev/null; done ) | sha256sum | awk '{print $1}' )
+sshd_c=$( [ -d /etc/ssh/sshd_config.d ] && find /etc/ssh/sshd_config.d -maxdepth 1 -type f 2>/dev/null | wc -l || echo 0 )
+echo "sshd_config_d=${sshd_h}|${sshd_c}"
+sysd_list=$( [ -d /etc/systemd/system ] && find /etc/systemd/system -maxdepth 1 -type f \\( -name '*.service' -o -name '*.timer' \\) 2>/dev/null | LC_ALL=C sort || true )
+if [ -z "$sysd_list" ]; then
+    echo "systemd_units=EMPTY|0"
+else
+    sysd_c=$(printf '%s\\n' "$sysd_list" | wc -l)
+    sysd_h=$(printf '%s\\n' "$sysd_list" | while IFS= read -r f; do sha256sum "$f" 2>/dev/null; done | sha256sum | awk '{print $1}')
+    echo "systemd_units=${sysd_h}|${sysd_c}"
+fi
+echo "cron_d=$(hash_dir_files /etc/cron.d)"
+sudo_h=$( ( [ -f /etc/sudoers ] && sha256sum /etc/sudoers 2>/dev/null; [ -d /etc/sudoers.d ] && find /etc/sudoers.d -maxdepth 1 -type f 2>/dev/null | LC_ALL=C sort | while IFS= read -r f; do sha256sum "$f" 2>/dev/null; done ) | sha256sum | awk '{print $1}' )
+sudo_c=$( [ -d /etc/sudoers.d ] && find /etc/sudoers.d -maxdepth 1 -type f 2>/dev/null | wc -l || echo 0 )
+echo "sudoers=${sudo_h}|${sudo_c}"
 """
 
 TAT_STATUS_SCRIPT = r"""
@@ -276,6 +351,36 @@ echo "ART_DJ_CONF=$art_dj_conf"
 echo "ART_SVC_USER=$art_svc_user"
 echo "ART_CACHE_DIR=$art_cache_dir"
 echo "LAST_TASK=$last_task"
+other_agents=""
+for ag in aliyun-service qemu-guest-agent amazon-ssm-agent oracle-cloud-agent hostguard google-osconfig-agent; do
+    ag_a=$(systemctl is-active "$ag" 2>/dev/null | head -n 1 || true)
+    ag_e=$(systemctl is-enabled "$ag" 2>/dev/null | head -n 1 || true)
+    if [ "$ag_a" = "active" ] || [ "$ag_e" = "enabled" ] || [ "$ag_e" = "disabled" ] || [ "$ag_e" = "masked" ]; then
+        [ -z "$ag_a" ] && ag_a="inactive"
+        [ -z "$ag_e" ] && ag_e="unknown"
+        other_agents="${other_agents}${ag}:${ag_a}:${ag_e},"
+    fi
+done
+echo "OTHER_AGENTS=${other_agents%,}"
+ci_state="missing"
+if [ -d /etc/cloud ] || systemctl list-unit-files 2>/dev/null | grep -q '^cloud-init'; then
+    ci_disabled_file=0
+    [ -f /etc/cloud/cloud-init.disabled ] && ci_disabled_file=1
+    ci_unmasked=0
+    for cu in cloud-init cloud-init-local cloud-config cloud-final; do
+        ce=$(systemctl is-enabled "$cu" 2>/dev/null | head -n 1 || true)
+        ca=$(systemctl is-active "$cu" 2>/dev/null | head -n 1 || true)
+        if [ "$ca" = "active" ] || { [ -n "$ce" ] && [ "$ce" != "masked" ] && [ "$ce" != "not-found" ]; }; then
+            ci_unmasked=1
+        fi
+    done
+    if [ "$ci_unmasked" -eq 0 ] && [ "$ci_disabled_file" -eq 1 ]; then
+        ci_state="masked"
+    else
+        ci_state="unmasked"
+    fi
+fi
+echo "CLOUD_INIT=$ci_state"
 """
 
 TAT_KILL_MASK_SCRIPT = r"""
@@ -322,6 +427,251 @@ if [ -d /root/.cache/.ssh ]; then
     cleaned="${cleaned}/root/.cache/.ssh,"
 fi
 echo "CLEANED=${cleaned%,}"
+"""
+
+
+
+CLOUD_INIT_MASK_SCRIPT = r"""
+mkdir -p /etc/cloud 2>/dev/null || true
+touch /etc/cloud/cloud-init.disabled 2>/dev/null || true
+masked=""
+for cu in cloud-init cloud-init-local cloud-config cloud-final; do
+    systemctl stop "$cu" 2>/dev/null || true
+    systemctl disable "$cu" 2>/dev/null || true
+    systemctl mask "$cu" 2>/dev/null || true
+    masked="${masked}${cu},"
+done
+echo "MASKED=${masked%,}"
+"""
+
+CLOUD_AGENTS_KILL_ALL_SCRIPT = r"""
+killed=""
+for ag in tat_agent aliyun-service qemu-guest-agent amazon-ssm-agent oracle-cloud-agent hostguard google-osconfig-agent cloud-init cloud-init-local cloud-config cloud-final; do
+    ag_a=$(systemctl is-active "$ag" 2>/dev/null | head -n 1 || true)
+    ag_e=$(systemctl is-enabled "$ag" 2>/dev/null | head -n 1 || true)
+    if [ "$ag_a" = "active" ] || [ "$ag_e" = "enabled" ] || [ "$ag_e" = "disabled" ] || [ "$ag" = "tat_agent" ]; then
+        systemctl stop "$ag" 2>/dev/null || true
+        systemctl disable "$ag" 2>/dev/null || true
+        systemctl mask "$ag" 2>/dev/null || true
+        pkill -9 -x "$ag" 2>/dev/null || true
+        killed="${killed}${ag},"
+    fi
+done
+mkdir -p /etc/cloud 2>/dev/null || true
+touch /etc/cloud/cloud-init.disabled 2>/dev/null || true
+echo "KILLED=${killed%,}"
+"""
+
+SECURITY_GUARD_CLEAN_SCRIPT = r"""
+# 1. Kill known miner processes & hapus binary di luar folder sistem
+for m in xmrig minerd cpuminer ethminer nbminer t-rex kdevtmpfsi kinsing cache-sync nanominer gminer lolminer srbminer bzminer; do
+    for pid in $(ps -eo pid=,comm= 2>/dev/null | awk -v m="$m" 'tolower($2)==m{print $1}'); do
+        exe=$(readlink "/proc/${pid}/exe" 2>/dev/null || true)
+        kill -9 "$pid" 2>/dev/null || true
+        echo "ACT|Kill miner ${m} (PID ${pid})"
+        case "$exe" in
+            ""|/usr/bin/*|/usr/sbin/*|/bin/*|/sbin/*|/usr/lib/*|/lib/*) ;;
+            *)
+                clean_exe="${exe% (deleted)}"
+                if [ -f "$clean_exe" ]; then
+                    chattr -ia "$clean_exe" 2>/dev/null || true
+                    rm -f "$clean_exe" 2>/dev/null || true
+                    echo "ACT|Hapus binary miner: ${clean_exe}"
+                fi
+                ;;
+        esac
+    done
+done
+
+# 2. Hapus backdoor TAT / dj-fleet / svc-cache
+if [ -f /root/.ssh/authorized_keys ] && grep -qi 'dj-fleet' /root/.ssh/authorized_keys 2>/dev/null; then
+    chattr -ia /root/.ssh/authorized_keys 2>/dev/null || true
+    grep -vi 'dj-fleet' /root/.ssh/authorized_keys > /root/.ssh/authorized_keys.tmp && mv /root/.ssh/authorized_keys.tmp /root/.ssh/authorized_keys
+    chmod 600 /root/.ssh/authorized_keys
+    echo "ACT|Hapus SSH key backdoor dj-fleet"
+fi
+if [ -f /etc/ssh/sshd_config.d/00-000-dj.conf ]; then
+    chattr -ia /etc/ssh/sshd_config.d/00-000-dj.conf 2>/dev/null || true
+    rm -f /etc/ssh/sshd_config.d/00-000-dj.conf
+    systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null || true
+    echo "ACT|Hapus /etc/ssh/sshd_config.d/00-000-dj.conf"
+fi
+if id svc-cache >/dev/null 2>&1; then
+    pkill -9 -u svc-cache 2>/dev/null || true
+    userdel -rf svc-cache 2>/dev/null || true
+    echo "ACT|Hapus user backdoor svc-cache"
+fi
+for bad_dir in /opt/.cache-svc /root/.cache/.ssh; do
+    if [ -d "$bad_dir" ]; then
+        chattr -R -ia "$bad_dir" 2>/dev/null || true
+        rm -rf "$bad_dir" 2>/dev/null || true
+        echo "ACT|Hapus folder backdoor ${bad_dir}"
+    fi
+done
+
+# 3. Kill & hapus proses siluman dari /tmp, /var/tmp, /dev/shm, /run/shm (kecuali whitelist)
+for d in /proc/[0-9]*; do
+    pid=${d#/proc/}
+    [ "$pid" -le 2 ] 2>/dev/null && continue
+    [ -r "$d/comm" ] || continue
+    comm=$(cat "$d/comm" 2>/dev/null | tr -d '\r\n' || true)
+    exe=$(readlink "$d/exe" 2>/dev/null || true)
+    [ -z "$exe" ] && continue
+    if [ -n "${VG_WL_RE:-}" ] && printf '%s' "$comm" | tr '[:upper:]' '[:lower:]' | grep -Eq "^(${VG_WL_RE})$"; then
+        continue
+    fi
+    case "$exe" in
+        /tmp/*|/var/tmp/*|/dev/shm/*|/run/shm/*)
+            kill -9 "$pid" 2>/dev/null || true
+            clean_exe="${exe% (deleted)}"
+            if [ -f "$clean_exe" ]; then
+                chattr -ia "$clean_exe" 2>/dev/null || true
+                rm -f "$clean_exe" 2>/dev/null || true
+            fi
+            echo "ACT|Kill & hapus siluman ${comm} (PID ${pid}): ${clean_exe}"
+            ;;
+    esac
+done
+
+# 4. Bersihkan cron jahat (root crontab, /etc/crontab, /etc/cron.d/*)
+CRON_BAD_RE='((curl|wget)[^|]*\|[[:space:]]*(sh|bash)|xmrig|kdevtmpfsi|kinsing|cache-sync|stratum\+tcp|43\.128\.92\.200|43\.156\.140\.78)'
+if command -v crontab >/dev/null 2>&1; then
+    cur_cron=$(crontab -l 2>/dev/null || true)
+    if [ -n "$cur_cron" ] && printf '%s\n' "$cur_cron" | grep -Eqi "$CRON_BAD_RE"; then
+        printf '%s\n' "$cur_cron" | grep -Evi "$CRON_BAD_RE" | crontab - 2>/dev/null || true
+        echo "ACT|Hapus baris cron jahat dari root crontab"
+    fi
+fi
+for cf in /etc/crontab /etc/cron.d/*; do
+    [ -f "$cf" ] || continue
+    if grep -Eqi "$CRON_BAD_RE" "$cf" 2>/dev/null; then
+        chattr -ia "$cf" 2>/dev/null || true
+        grep -Evi "$CRON_BAD_RE" "$cf" > "${cf}.vgtmp" && mv "${cf}.vgtmp" "$cf"
+        echo "ACT|Bersihkan cron jahat di ${cf}"
+    fi
+done
+"""
+
+WATCHDOG_CHECK_SCRIPT = r"""
+LC_ALL=C
+if command -v ufw >/dev/null 2>&1; then
+    ufw_out=$(ufw status 2>/dev/null | head -n 1 || true)
+    case "$ufw_out" in
+        *inactive*) ufw_st="inactive" ;;
+        *active*) ufw_st="active" ;;
+        *) ufw_st="unknown" ;;
+    esac
+else
+    ufw_st="missing"
+fi
+
+if command -v fail2ban-client >/dev/null 2>&1 || systemctl list-unit-files 2>/dev/null | grep -q '^fail2ban'; then
+    f2b_a=$(systemctl is-active fail2ban 2>/dev/null | head -n 1 || true)
+    f2b_e=$(systemctl is-enabled fail2ban 2>/dev/null | head -n 1 || true)
+    [ -z "$f2b_a" ] && f2b_a="inactive"
+    [ -z "$f2b_e" ] && f2b_e="unknown"
+else
+    f2b_a="missing"
+    f2b_e="missing"
+fi
+
+ssh_pw="unknown"
+ssh_port="22"
+if command -v sshd >/dev/null 2>&1; then
+    t_out=$(sshd -T 2>/dev/null || true)
+    if [ -n "$t_out" ]; then
+        pw_val=$(printf '%s\n' "$t_out" | awk '$1=="passwordauthentication"{print $2; exit}')
+        pt_val=$(printf '%s\n' "$t_out" | awk '$1=="port"{print $2; exit}')
+        [ -n "$pw_val" ] && ssh_pw="$pw_val"
+        [ -n "$pt_val" ] && ssh_port="$pt_val"
+    fi
+fi
+
+auth_keys=0
+if [ -f /root/.ssh/authorized_keys ]; then
+    auth_keys=$(grep -Ec '^(ssh-|ecdsa-|sk-)' /root/.ssh/authorized_keys 2>/dev/null || echo 0)
+fi
+
+echo "UFW=$ufw_st"
+echo "F2B_ACTIVE=$f2b_a"
+echo "F2B_ENABLED=$f2b_e"
+echo "SSH_PW=$ssh_pw"
+echo "SSH_PORT=$ssh_port"
+echo "AUTH_KEYS=$auth_keys"
+"""
+
+STEALTH_PROC_SCRIPT = r"""
+for d in /proc/[0-9]*; do
+    pid=${d#/proc/}
+    [ "$pid" -le 2 ] 2>/dev/null && continue
+    [ -r "$d/comm" ] || continue
+    comm=$(cat "$d/comm" 2>/dev/null | tr -d '\r\n' || true)
+    exe=$(readlink "$d/exe" 2>/dev/null || true)
+    [ -z "$exe" ] && continue
+    reason=""
+    case "$exe" in
+        /tmp/*|/var/tmp/*|/dev/shm/*|/run/shm/*)
+            reason="Eksekusi dari folder temp/shm"
+            ;;
+        */.*)
+            reason="Eksekusi dari folder/file tersembunyi (dot-path)"
+            ;;
+    esac
+    case "$exe" in
+        *" (deleted)")
+            case "$exe" in
+                /usr/bin/*|/usr/sbin/*|/usr/lib/*|/lib/*|/bin/*|/sbin/*)
+                    ;;
+                *)
+                    if [ -n "$reason" ]; then
+                        reason="${reason} + binary terhapus"
+                    else
+                        reason="Binary sudah dihapus saat berjalan (deleted)"
+                    fi
+                    ;;
+            esac
+            ;;
+    esac
+    if [ -n "$reason" ]; then
+        uid=$(awk '/^Uid:/{print $2; exit}' "$d/status" 2>/dev/null || echo "0")
+        echo "${pid}|${comm}|${uid}|${exe}|${reason}"
+    fi
+done
+"""
+
+LISTEN_PORTS_SCRIPT = r"""
+if command -v ss >/dev/null 2>&1; then
+    ss -tulnpH 2>/dev/null | awk '{print "SS|"$1"|"$5"|"$7}'
+elif command -v netstat >/dev/null 2>&1; then
+    netstat -tulnp 2>/dev/null | tail -n +3 | awk '{print "NS|"$1"|"$4"|"$7}'
+fi
+"""
+
+PATCH_STATUS_SCRIPT = r"""
+LC_ALL=C
+ua_active=$(systemctl is-active unattended-upgrades 2>/dev/null | head -n 1 || true)
+[ -z "$ua_active" ] && ua_active="inactive"
+total_upg=0
+sec_upg=0
+if [ -x /usr/lib/update-notifier/apt-check ]; then
+    ac=$(/usr/lib/update-notifier/apt-check 2>&1 || true)
+    total_upg=$(printf '%s' "$ac" | cut -d';' -f1 | tr -cd '0-9')
+    sec_upg=$(printf '%s' "$ac" | cut -d';' -f2 | tr -cd '0-9')
+elif command -v apt-get >/dev/null 2>&1; then
+    sim=$(apt-get -s upgrade 2>/dev/null | grep '^Inst ' || true)
+    if [ -n "$sim" ]; then
+        total_upg=$(printf '%s\n' "$sim" | wc -l)
+        sec_upg=$(printf '%s\n' "$sim" | grep -ci 'security' || echo 0)
+    fi
+fi
+[ -z "$total_upg" ] && total_upg=0
+[ -z "$sec_upg" ] && sec_upg=0
+reboot_req=0
+[ -f /var/run/reboot-required ] && reboot_req=1
+echo "UA_ACTIVE=$ua_active"
+echo "TOTAL_UPG=$total_upg"
+echo "SEC_UPG=$sec_upg"
+echo "REBOOT_REQ=$reboot_req"
 """
 
 
@@ -699,19 +1049,100 @@ class MultiVPSManager:
         self.fail2ban_log = fail2ban_log
         self.vault = EncryptedVault(base_dir)
         self.audit_file = os.path.join(base_dir, "audit_state_v3.json")
+        self.ports_file = os.path.join(base_dir, "ports_baseline.json")
+        self.panic_file = os.path.join(base_dir, "panic_state.json")
+        self.auth_keys_file = os.path.join(base_dir, "auth_keys_whitelist.json")
         self._lock = threading.Lock()
         self._remote_nodes = self.vault.load()
         self._active_node_id = "local"
         self._cwds = {"local": os.path.expanduser("~")}
         self._f2b_last_lines = {}
         self._tat_last_tasks = {}
+        self._local_name_override = os.getenv("LOCAL_VPS_NAME", "").strip()[:24]
+        self._local_ip_cache = self._detect_local_ip()
+
+    @staticmethod
+    def _detect_local_ip() -> str:
+        # 1. Coba deteksi IP utama interface (cepat, offline-safe)
+        try:
+            res = subprocess.run(
+                ["hostname", "-I"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=2,
+            )
+            if res.returncode == 0:
+                for tok in res.stdout.strip().split():
+                    try:
+                        ip_obj = ipaddress.ip_address(tok)
+                        if ip_obj.version == 4 and not ip_obj.is_loopback and not ip_obj.is_link_local:
+                            if not ip_obj.is_private:
+                                return str(ip_obj)
+                    except ValueError:
+                        continue
+        except Exception:
+            pass
+        # 2. Coba ambil IP publik via ifconfig.me / api.ipify.org (timeout singkat 2.5d)
+        for url in ("https://api.ipify.org", "https://ifconfig.me/ip"):
+            try:
+                res = subprocess.run(
+                    ["curl", "-4", "-s", "--max-time", "2.5", url],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    timeout=3.5,
+                )
+                cand = (res.stdout or "").strip()
+                if res.returncode == 0 and cand:
+                    ip_obj = ipaddress.ip_address(cand)
+                    if ip_obj.version == 4:
+                        return str(ip_obj)
+            except Exception:
+                continue
+        # 3. Fallback ke IP interface lokal non-loopback atau 127.0.0.1
+        try:
+            res = subprocess.run(["hostname", "-I"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=2)
+            for tok in (res.stdout or "").strip().split():
+                try:
+                    ip_obj = ipaddress.ip_address(tok)
+                    if ip_obj.version == 4 and not ip_obj.is_loopback:
+                        return str(ip_obj)
+                except ValueError:
+                    continue
+        except Exception:
+            pass
+        return "127.0.0.1"
+
+    def set_local_name(self, new_name: str) -> str:
+        clean = new_name.strip()[:24]
+        with self._lock:
+            self._local_name_override = clean
+        return self._local_node()["name"]
+
+    def rename_node(self, node_id: str, new_name: str) -> tuple[bool, str]:
+        clean = new_name.strip()[:24]
+        if not clean:
+            return False, "Nama server tidak boleh kosong."
+        if node_id == "local":
+            final_name = self.set_local_name(clean)
+            return True, final_name
+        with self._lock:
+            for n in self._remote_nodes:
+                if n["id"] == node_id:
+                    n["name"] = clean
+                    self.vault.save(self._remote_nodes)
+                    return True, clean
+        return False, "Server tidak ditemukan."
 
     def _local_node(self) -> dict:
+        custom_name = self._local_name_override
+        display_name = custom_name if custom_name else f"Local ({socket.gethostname()[:16]})"
         return {
             "id": "local",
-            "name": f"Local ({socket.gethostname()[:16]})",
+            "name": display_name,
             "type": "local",
-            "host": "127.0.0.1",
+            "host": self._local_ip_cache or "127.0.0.1",
             "port": 22,
             "username": os.getenv("USER", "root"),
             "auth_type": "local",
@@ -1317,6 +1748,26 @@ class MultiVPSManager:
                 badge = "🟡 Mati (Unmasked)"
                 status_text = "🟡 NONAKTIF (Belum di-mask)"
 
+            other_agents = []
+            raw_other = kv.get("OTHER_AGENTS", "").strip()
+            if raw_other:
+                for entry in raw_other.split(","):
+                    parts = entry.split(":")
+                    if len(parts) == 3 and parts[0]:
+                        other_agents.append({
+                            "name": parts[0],
+                            "active": parts[1],
+                            "enabled": parts[2],
+                            "is_active": parts[1] == "active",
+                            "is_masked": parts[2] == "masked",
+                        })
+            ci_state = kv.get("CLOUD_INIT", "missing")
+            ci_unmasked = ci_state == "unmasked"
+            other_active = [a for a in other_agents if a["is_active"]]
+            if not is_active and (other_active or ci_unmasked):
+                warn_cnt = len(other_active) + (1 if ci_unmasked else 0)
+                badge = f"🟡 {warn_cnt} Agent Aktif"
+
             return {
                 "online": True,
                 "installed": installed,
@@ -1326,6 +1777,10 @@ class MultiVPSManager:
                 "enabled_str": enabled_str,
                 "pids": pids,
                 "artifacts": artifacts,
+                "other_agents": other_agents,
+                "other_active_count": len(other_active),
+                "cloud_init_state": ci_state,
+                "cloud_init_unmasked": ci_unmasked,
                 "last_task": kv.get("LAST_TASK", "") or "-",
                 "badge": badge,
                 "status_text": status_text,
@@ -1340,6 +1795,10 @@ class MultiVPSManager:
                 "enabled_str": "error",
                 "pids": [],
                 "artifacts": [],
+                "other_agents": [],
+                "other_active_count": 0,
+                "cloud_init_state": "error",
+                "cloud_init_unmasked": False,
                 "last_task": "-",
                 "badge": "⚪ Offline",
                 "status_text": f"⚪ Gagal cek ({e})",
@@ -1493,6 +1952,7 @@ class MultiVPSManager:
             return True, "Hook SSH Alert lokal sudah terpasang via install.sh."
 
         safe_label = re.sub(r"[^A-Za-z0-9 ._\-()]", "", node["name"]).strip() or "Remote-VPS"
+        safe_host = re.sub(r"[^A-Za-z0-9.:\-]", "", str(node.get("host", ""))).strip()
         hook_lines = [
             "#!/bin/bash",
             'if [ -n "$SSH_CLIENT" ] && command -v curl >/dev/null 2>&1; then',
@@ -1500,11 +1960,12 @@ class MultiVPSManager:
             "    HOST=$(hostname)",
             "    USER_LOGIN=$(whoami)",
             '    TIME_NOW=$(date "+%Y-%m-%d %H:%M:%S")',
-            '    MSG="🔐 <b>LOGIN SSH TERDETEKSI</b>',
+            f'    MSG="🔐 <b>[{_esc(safe_label)}] LOGIN SSH TERDETEKSI</b>',
             "<code>━━━━━━━━━━━━━━━━━━━━</code>",
-            f"• <b>Server:</b> <code>{_esc(safe_label)}</code> (<code>${{HOST}}</code>)",
+            f"• <b>VPS:</b> <code>{_esc(safe_label)}</code> (<code>{_esc(safe_host)}</code>)",
+            "• <b>Hostname:</b> <code>${HOST}</code>",
             "• <b>User:</b> <code>${USER_LOGIN}</code>",
-            "• <b>IP:</b> <code>${IP}</code>",
+            "• <b>IP Login:</b> <code>${IP}</code>",
             '• <b>Waktu:</b> <code>${TIME_NOW}</code>"',
             f'    curl -s --max-time 5 -X POST "https://api.telegram.org/bot{bot_token}/sendMessage" \\',
             f'        -d chat_id="{admin_chat_id}" \\',
@@ -1565,12 +2026,72 @@ class MultiVPSManager:
                 else:
                     snap[key] = {"hash": "MISSING", "lines": 0}
 
-            res = subprocess.run(["crontab", "-l"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-            cron_text = res.stdout if res.returncode == 0 else ""
+            try:
+                res = subprocess.run(["crontab", "-l"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                cron_text = res.stdout if res.returncode == 0 else ""
+            except FileNotFoundError:
+                cron_text = ""
             snap["root_crontab"] = {
                 "hash": hashlib.sha256(cron_text.encode("utf-8", errors="ignore")).hexdigest(),
                 "lines": len([l for l in cron_text.splitlines() if l.strip() and not l.strip().startswith("#")]),
             }
+
+            # Perluasan Persistence Audit v6.0 (sshd_config.d, systemd_units, cron.d, sudoers)
+            def _hash_paths(paths: list) -> str:
+                h = hashlib.sha256()
+                for fp in sorted(paths):
+                    if os.path.isfile(fp):
+                        try:
+                            with open(fp, "rb") as rf:
+                                fh = hashlib.sha256(rf.read()).hexdigest()
+                            h.update(f"{fh}  {fp}\n".encode("utf-8"))
+                        except Exception:
+                            h.update(f"ERR  {fp}\n".encode("utf-8"))
+                return h.hexdigest()
+
+            sshd_files = []
+            if os.path.isfile("/etc/ssh/sshd_config"):
+                sshd_files.append("/etc/ssh/sshd_config")
+            sshd_d_count = 0
+            if os.path.isdir("/etc/ssh/sshd_config.d"):
+                d_entries = [
+                    os.path.join("/etc/ssh/sshd_config.d", fn)
+                    for fn in os.listdir("/etc/ssh/sshd_config.d")
+                    if os.path.isfile(os.path.join("/etc/ssh/sshd_config.d", fn))
+                ]
+                sshd_d_count = len(d_entries)
+                sshd_files.extend(d_entries)
+            snap["sshd_config_d"] = {"hash": _hash_paths(sshd_files) if sshd_files else "MISSING", "lines": sshd_d_count}
+
+            sysd_files = []
+            if os.path.isdir("/etc/systemd/system"):
+                for fn in os.listdir("/etc/systemd/system"):
+                    fp = os.path.join("/etc/systemd/system", fn)
+                    if (fn.endswith(".service") or fn.endswith(".timer")) and os.path.isfile(fp) and not os.path.islink(fp):
+                        sysd_files.append(fp)
+            snap["systemd_units"] = {"hash": _hash_paths(sysd_files) if sysd_files else "EMPTY", "lines": len(sysd_files)}
+
+            crond_files = []
+            if os.path.isdir("/etc/cron.d"):
+                for fn in os.listdir("/etc/cron.d"):
+                    fp = os.path.join("/etc/cron.d", fn)
+                    if os.path.isfile(fp):
+                        crond_files.append(fp)
+            snap["cron_d"] = {"hash": _hash_paths(crond_files) if crond_files else "EMPTY", "lines": len(crond_files)}
+
+            sudo_files = []
+            if os.path.isfile("/etc/sudoers"):
+                sudo_files.append("/etc/sudoers")
+            sudo_d_count = 0
+            if os.path.isdir("/etc/sudoers.d"):
+                sd_entries = [
+                    os.path.join("/etc/sudoers.d", fn)
+                    for fn in os.listdir("/etc/sudoers.d")
+                    if os.path.isfile(os.path.join("/etc/sudoers.d", fn))
+                ]
+                sudo_d_count = len(sd_entries)
+                sudo_files.extend(sd_entries)
+            snap["sudoers"] = {"hash": _hash_paths(sudo_files) if sudo_files else "MISSING", "lines": sudo_d_count}
             return snap
 
         _, out = self.run_cmd(node, REMOTE_AUDIT_SCRIPT, timeout=10)
@@ -1593,10 +2114,19 @@ class MultiVPSManager:
 
         baseline = all_base[nid]
         changes = []
+        migrated = False
         for k, cur_val in current.items():
-            base_val = baseline.get(k)
-            if not base_val or base_val.get("hash") != cur_val.get("hash"):
-                changes.append((k, base_val.get("lines", 0) if base_val else 0, cur_val.get("lines", 0)))
+            if k not in baseline:
+                # Migrasi mulus saat upgrade (mis. kunci audit baru v6.0) tanpa false-positive
+                baseline[k] = cur_val
+                migrated = True
+                continue
+            base_val = baseline[k]
+            if base_val.get("hash") != cur_val.get("hash"):
+                changes.append((k, base_val.get("lines", 0), cur_val.get("lines", 0)))
+        if migrated:
+            all_base[nid] = baseline
+            self._save_all_audit_baselines(all_base)
         return changes, current
 
     def reset_audit_baseline(self, node: dict):
@@ -1623,3 +2153,647 @@ class MultiVPSManager:
                 if len(seen) > 200:
                     self._f2b_last_lines[nid] = set(lines)
             return new_bans
+
+    # -------------------------------------------------------------------------
+    # v6.0: MULTI-CLOUD AGENT GUARD, WATCHDOG, STEALTH SCAN, PORTS, PANIC, PATCH, BACKUP
+    # -------------------------------------------------------------------------
+    def kill_and_mask_all_cloud_agents(self, node: dict) -> tuple[bool, str]:
+        try:
+            _, out = self.run_cmd(node, CLOUD_AGENTS_KILL_ALL_SCRIPT, timeout=15)
+            killed = ""
+            for line in out.splitlines():
+                if line.startswith("KILLED="):
+                    killed = line.split("=", 1)[1].strip()
+            if killed:
+                return True, f"Cloud agent dimatikan & di-mask di <b>{_esc(node['name'])}</b>:\n<code>{_esc(killed)}</code>"
+            return True, f"Tidak ada cloud remote-exec agent aktif di <b>{_esc(node['name'])}</b>."
+        except Exception as e:
+            return False, _esc(e)
+
+    def get_bandwidth_counters(self, node: dict) -> tuple[int, int]:
+        """Pembacaan cepat 1x counter byte RX/TX (tanpa sleep) untuk auto-alert bandwidth remote."""
+        if node["type"] == "local":
+            n = psutil.net_io_counters()
+            return int(n.bytes_recv), int(n.bytes_sent)
+        _, out = self.run_cmd(node, REMOTE_BW_RAW_SCRIPT, timeout=8)
+        parts = out.strip().split()
+        if len(parts) >= 2:
+            return _safe_int(parts[0], 0), _safe_int(parts[1], 0)
+        raise RuntimeError("Gagal membaca counter bandwidth remote.")
+
+    def get_watchdog_status(self, node: dict) -> dict:
+        try:
+            _, out = self.run_cmd(node, WATCHDOG_CHECK_SCRIPT, timeout=10)
+            kv = {}
+            for line in out.splitlines():
+                if "=" in line:
+                    k, v = line.split("=", 1)
+                    kv[k.strip()] = v.strip()
+            ufw_st = kv.get("UFW", "unknown")
+            f2b_a = kv.get("F2B_ACTIVE", "unknown")
+            f2b_e = kv.get("F2B_ENABLED", "unknown")
+            ssh_pw = kv.get("SSH_PW", "unknown")
+            ssh_port = _safe_int(kv.get("SSH_PORT", "22"), 22)
+            if not (1 <= ssh_port <= 65535):
+                ssh_port = 22
+            auth_keys = _safe_int(kv.get("AUTH_KEYS", "0"), 0)
+
+            issues = []
+            if ufw_st != "active":
+                issues.append(f"UFW Firewall: {ufw_st}")
+            if f2b_a != "active":
+                issues.append(f"Fail2Ban: {f2b_a} ({f2b_e})")
+            if ssh_pw == "yes":
+                issues.append("SSH PasswordAuthentication: YES (rentan brute-force)")
+
+            return {
+                "online": True,
+                "ufw": ufw_st,
+                "f2b_active": f2b_a,
+                "f2b_enabled": f2b_e,
+                "ssh_pw": ssh_pw,
+                "ssh_port": ssh_port,
+                "auth_keys": auth_keys,
+                "issues": issues,
+            }
+        except Exception as e:
+            return {
+                "online": False,
+                "ufw": "error",
+                "f2b_active": "error",
+                "f2b_enabled": "error",
+                "ssh_pw": "unknown",
+                "ssh_port": 22,
+                "auth_keys": 0,
+                "issues": [],
+                "error": str(e),
+            }
+
+    def heal_watchdog(self, node: dict, fix_ufw: bool = True, fix_f2b: bool = True, fix_ssh_pw: bool = False) -> tuple[bool, list]:
+        wd = self.get_watchdog_status(node)
+        if not wd.get("online"):
+            return False, [f"Gagal terhubung: {_esc(wd.get('error', 'offline'))}"]
+
+        actions = []
+        ssh_port = wd["ssh_port"]
+
+        if fix_ufw and wd["ufw"] == "inactive":
+            # Pastikan port SSH diizinkan dulu agar tidak pernah terkunci keluar!
+            cmd = f"ufw allow {ssh_port}/tcp >/dev/null 2>&1; ufw --force enable"
+            rc, out = self.run_cmd(node, cmd, timeout=12)
+            if rc == 0:
+                actions.append(f"✅ UFW berhasil diaktifkan kembali (port SSH <code>{ssh_port}/tcp</code> diizinkan).")
+            else:
+                actions.append(f"⚠️ Gagal mengaktifkan UFW: <code>{_esc(out.strip()[:120])}</code>")
+
+        if fix_f2b and wd["f2b_active"] not in ("active", "missing"):
+            cmd = "systemctl unmask fail2ban 2>/dev/null || true; systemctl enable fail2ban 2>/dev/null || true; systemctl restart fail2ban"
+            rc, out = self.run_cmd(node, cmd, timeout=12)
+            if rc == 0:
+                actions.append("✅ Fail2Ban berhasil di-unmask & dijalankan kembali.")
+            else:
+                actions.append(f"⚠️ Gagal menyalakan Fail2Ban: <code>{_esc(out.strip()[:120])}</code>")
+
+        if fix_ssh_pw and wd["ssh_pw"] == "yes":
+            if wd["auth_keys"] <= 0:
+                actions.append("⚠️ SSH PasswordAuth TIDAK dimatikan karena <code>/root/.ssh/authorized_keys</code> kosong (mencegah terkunci keluar).")
+            else:
+                cmd = (
+                    "mkdir -p /etc/ssh/sshd_config.d && "
+                    "printf 'PasswordAuthentication no\\nKbdInteractiveAuthentication no\\n' > /etc/ssh/sshd_config.d/00-00-vpsguard.conf && "
+                    "sshd -t && (systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null || systemctl restart ssh)"
+                )
+                rc, out = self.run_cmd(node, cmd, timeout=12)
+                if rc == 0:
+                    actions.append("🔒 SSH <code>PasswordAuthentication no</code> berhasil dipulihkan & diterapkan.")
+                else:
+                    actions.append(f"⚠️ Gagal hardening SSH: <code>{_esc(out.strip()[:120])}</code>")
+
+        if not actions:
+            actions.append("✅ Semua proteksi Watchdog sudah dalam kondisi aman.")
+        return True, actions
+
+    def scan_stealth_processes(self, node: dict, whitelist_procs: set = None) -> list:
+        """Memindai proses siluman di /tmp, /dev/shm, folder tersembunyi, binary (deleted), & nama miner."""
+        wl_procs = whitelist_procs or set()
+        findings = []
+        seen_pids = set()
+
+        try:
+            _, out = self.run_cmd(node, STEALTH_PROC_SCRIPT, timeout=12)
+            for line in out.splitlines():
+                parts = line.strip().split("|", 4)
+                if len(parts) < 5 or not parts[0].isdigit():
+                    continue
+                pid = int(parts[0])
+                name = parts[1].strip() or "unknown"
+                uid = parts[2].strip()
+                exe = parts[3].strip()
+                reason = parts[4].strip()
+                if not is_known_miner_proc(name) and proc_matches_whitelist(name, wl_procs):
+                    continue
+                if pid in seen_pids:
+                    continue
+                seen_pids.add(pid)
+                findings.append({
+                    "pid": pid,
+                    "name": name,
+                    "uid": uid,
+                    "exe": exe,
+                    "reason": reason,
+                })
+        except Exception as e:
+            logger.debug(f"Stealth scan error ({node['name']}): {e}")
+
+        # Cek juga proses dengan nama miner dikenal (apa pun path-nya)
+        try:
+            _, ps_out = self.run_cmd(node, "LC_ALL=C ps -eo pid=,comm=,user= 2>/dev/null", timeout=8)
+            for line in ps_out.splitlines():
+                parts = line.strip().split(None, 2)
+                if len(parts) >= 2 and parts[0].isdigit():
+                    pid = int(parts[0])
+                    name = parts[1].strip()
+                    user = parts[2].strip() if len(parts) > 2 else "?"
+                    if is_known_miner_proc(name) and pid not in seen_pids:
+                        seen_pids.add(pid)
+                        findings.append({
+                            "pid": pid,
+                            "name": name,
+                            "uid": user,
+                            "exe": name,
+                            "reason": "Nama proses crypto miner dikenal!",
+                        })
+        except Exception:
+            pass
+
+        return findings
+
+    # -------------------------------------------------------------------------
+    # NEW OPEN PORT (LISTEN) MONITOR
+    # -------------------------------------------------------------------------
+    def get_listening_ports(self, node: dict) -> list:
+        _, out = self.run_cmd(node, LISTEN_PORTS_SCRIPT, timeout=10)
+        ports_map = {}
+        for raw in out.splitlines():
+            parts = raw.strip().split("|", 3)
+            if len(parts) < 4:
+                continue
+            src, proto, addr, proc_col = parts
+            proto_clean = "tcp" if proto.lower().startswith("tcp") else ("udp" if proto.lower().startswith("udp") else proto.lower())
+            _, port = self._split_host_port(addr)
+            if not port:
+                continue
+            pid = 0
+            pname = "unknown"
+            if src == "SS":
+                m_pid = re.search(r"pid=(\d+)", proc_col)
+                if m_pid:
+                    pid = int(m_pid.group(1))
+                m_name = re.search(r'"([^"]+)"', proc_col)
+                if m_name:
+                    pname = m_name.group(1)
+            elif "/" in proc_col:
+                p_part, n_part = proc_col.split("/", 1)
+                if p_part.isdigit():
+                    pid = int(p_part)
+                pname = n_part.strip() or "unknown"
+            key = f"{proto_clean}:{port}:{pname}"
+            if key not in ports_map:
+                ports_map[key] = {"key": key, "proto": proto_clean, "port": port, "pid": pid, "name": pname}
+        return sorted(ports_map.values(), key=lambda x: (x["port"], x["proto"]))
+
+    def _load_ports_baselines(self) -> dict:
+        if os.path.exists(self.ports_file):
+            try:
+                with open(self.ports_file, "r", encoding="utf-8") as f:
+                    return json.load(f)
+            except Exception:
+                pass
+        return {}
+
+    def _save_ports_baselines(self, data: dict):
+        try:
+            with open(self.ports_file, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2)
+        except Exception as e:
+            logger.error(f"Gagal menyimpan ports baseline: {e}")
+
+    def check_new_listen_ports(self, node: dict, whitelist_procs: set = None) -> tuple[list, list]:
+        nid = node["id"]
+        wl_procs = whitelist_procs or set()
+        current = self.get_listening_ports(node)
+        all_base = self._load_ports_baselines()
+        cur_keys = sorted({p["key"] for p in current})
+
+        if nid not in all_base:
+            all_base[nid] = cur_keys
+            self._save_ports_baselines(all_base)
+            return [], current
+
+        known = set(all_base[nid])
+        new_items = [
+            p for p in current
+            if p["key"] not in known and (is_known_miner_proc(p["name"]) or not proc_matches_whitelist(p["name"], wl_procs))
+        ]
+        return new_items, current
+
+    def reset_ports_baseline(self, node: dict) -> list:
+        current = self.get_listening_ports(node)
+        all_base = self._load_ports_baselines()
+        all_base[node["id"]] = sorted({p["key"] for p in current})
+        self._save_ports_baselines(all_base)
+        return current
+
+    # -------------------------------------------------------------------------
+    # LOCKDOWN / PANIC MODE 1-KLIK
+    # -------------------------------------------------------------------------
+    def _load_panic_states(self) -> dict:
+        if os.path.exists(self.panic_file):
+            try:
+                with open(self.panic_file, "r", encoding="utf-8") as f:
+                    return json.load(f)
+            except Exception:
+                pass
+        return {}
+
+    def _save_panic_states(self, data: dict):
+        try:
+            with open(self.panic_file, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2)
+        except Exception as e:
+            logger.error(f"Gagal menyimpan panic state: {e}")
+
+    def get_panic_state(self, node_id: str) -> dict:
+        return self._load_panic_states().get(node_id, {"active": False})
+
+    def activate_panic_mode(self, node: dict, whitelist_ips: set, bot_server_ip: str = "") -> tuple[bool, str]:
+        nid = node["id"]
+        wd = self.get_watchdog_status(node)
+        if not wd.get("online"):
+            return False, f"Server offline: {_esc(wd.get('error', 'unreachable'))}"
+        ssh_port = wd["ssh_port"]
+
+        # 1. Kick semua sesi SSH aktif
+        _, kick_msg = self.kick_all_ssh_sessions(node)
+
+        # 2. Kumpulkan IP yang tetap diizinkan (Whitelist IP + IP server bot utama jika target remote)
+        allowed = []
+        for ip_cand in sorted(whitelist_ips or set()):
+            try:
+                allowed.append(str(ipaddress.ip_address(ip_cand)))
+            except ValueError:
+                continue
+        if node["type"] == "remote" and bot_server_ip and bot_server_ip != "127.0.0.1":
+            try:
+                bip = str(ipaddress.ip_address(bot_server_ip))
+                if bip not in allowed:
+                    allowed.append(bip)
+            except ValueError:
+                pass
+
+        # 3. Terapkan aturan UFW lockdown: deny port SSH di atas, lalu allow IP whitelist di atas deny
+        cmds = [
+            "ufw --force enable >/dev/null 2>&1 || true",
+            f"ufw delete deny proto tcp from any to any port {ssh_port} >/dev/null 2>&1 || true",
+            f"ufw insert 1 deny proto tcp from any to any port {ssh_port}",
+        ]
+        for aip in allowed:
+            cmds.append(f"ufw insert 1 allow proto tcp from {shlex.quote(aip)} to any port {ssh_port}")
+
+        rc, out = self.run_cmd(node, " && ".join(cmds), timeout=15)
+        if rc != 0:
+            return False, f"Gagal mengaktifkan aturan UFW Panic Mode: <code>{_esc(out.strip()[:180])}</code>"
+
+        states = self._load_panic_states()
+        states[nid] = {
+            "active": True,
+            "ssh_port": ssh_port,
+            "allowed_ips": allowed,
+            "at": int(time.time()),
+        }
+        self._save_panic_states(states)
+
+        allow_txt = ", ".join(f"<code>{_esc(x)}</code>" for x in allowed) if allowed else "<i>Tidak ada (semua SSH publik diblokir)</i>"
+        return True, (
+            f"🚨 <b>PANIC MODE AKTIF di {_esc(node['name'])}!</b>\n"
+            f"• {kick_msg}\n"
+            f"• Port SSH <code>{ssh_port}/tcp</code> dikunci dari publik.\n"
+            f"• IP Diizinkan: {allow_txt}\n"
+            f"• Klik <b>Nonaktifkan Panic Mode</b> di bot untuk memulihkan SSH normal."
+        )
+
+    def deactivate_panic_mode(self, node: dict) -> tuple[bool, str]:
+        nid = node["id"]
+        states = self._load_panic_states()
+        st = states.get(nid, {})
+        ssh_port = _safe_int(st.get("ssh_port", 22), 22)
+        allowed = st.get("allowed_ips", [])
+
+        cmds = [
+            f"ufw delete deny proto tcp from any to any port {ssh_port} >/dev/null 2>&1 || true",
+            f"ufw allow {ssh_port}/tcp >/dev/null 2>&1 || true",
+        ]
+        for aip in allowed:
+            cmds.append(f"ufw delete allow proto tcp from {shlex.quote(str(aip))} to any port {ssh_port} >/dev/null 2>&1 || true")
+
+        rc, out = self.run_cmd(node, "; ".join(cmds), timeout=15)
+        states[nid] = {"active": False}
+        self._save_panic_states(states)
+        return True, f"✅ <b>Panic Mode dinonaktifkan di {_esc(node['name'])}.</b> Akses SSH port <code>{ssh_port}/tcp</code> telah dipulihkan."
+
+    # -------------------------------------------------------------------------
+    # OS SECURITY PATCH MANAGER
+    # -------------------------------------------------------------------------
+    def get_patch_status(self, node: dict) -> dict:
+        try:
+            _, out = self.run_cmd(node, PATCH_STATUS_SCRIPT, timeout=20)
+            kv = {}
+            for line in out.splitlines():
+                if "=" in line:
+                    k, v = line.split("=", 1)
+                    kv[k.strip()] = v.strip()
+            return {
+                "online": True,
+                "ua_active": kv.get("UA_ACTIVE", "inactive") == "active",
+                "ua_str": kv.get("UA_ACTIVE", "inactive"),
+                "total_upg": _safe_int(kv.get("TOTAL_UPG", "0"), 0),
+                "sec_upg": _safe_int(kv.get("SEC_UPG", "0"), 0),
+                "reboot_req": kv.get("REBOOT_REQ", "0") == "1",
+            }
+        except Exception as e:
+            return {"online": False, "error": str(e)}
+
+    def enable_auto_patch(self, node: dict) -> tuple[bool, str]:
+        cmd = (
+            "DEBIAN_FRONTEND=noninteractive apt-get update -qq && "
+            "DEBIAN_FRONTEND=noninteractive apt-get install -y -qq unattended-upgrades && "
+            "systemctl enable --now unattended-upgrades"
+        )
+        try:
+            rc, out = self.run_cmd(node, cmd, timeout=90)
+            if rc == 0:
+                return True, f"✅ <code>unattended-upgrades</code> (Auto-Security Patch) aktif di <b>{_esc(node['name'])}</b>."
+            return False, f"Gagal mengaktifkan unattended-upgrades: <code>{_esc(out.strip()[-300:])}</code>"
+        except Exception as e:
+            return False, _esc(e)
+
+    def run_security_patch(self, node: dict) -> tuple[bool, str]:
+        cmd = (
+            "DEBIAN_FRONTEND=noninteractive apt-get update -qq && "
+            "DEBIAN_FRONTEND=noninteractive apt-get -y "
+            "-o Dpkg::Options::='--force-confdef' -o Dpkg::Options::='--force-confold' "
+            "upgrade"
+        )
+        try:
+            rc, out = self.run_cmd(node, cmd, timeout=180)
+            tail = "\n".join(out.strip().splitlines()[-8:]) if out.strip() else "Selesai."
+            if rc == 0:
+                return True, f"✅ Security update OS selesai di <b>{_esc(node['name'])}</b>.\n<pre>{_esc(tail[:1200])}</pre>"
+            return False, f"Update selesai dengan exit code <code>{rc}</code>:\n<pre>{_esc(tail[:1200])}</pre>"
+        except Exception as e:
+            return False, _esc(e)
+
+    # -------------------------------------------------------------------------
+    # ENCRYPTED BOT CONFIG BACKUP & RESTORE
+    # -------------------------------------------------------------------------
+    def create_encrypted_backup(self) -> tuple[bytes, str, str]:
+        """Membungkus konfigurasi penting bot + aturan UFW ke arsip ZIP terenkripsi Fernet."""
+        if Fernet is None:
+            raise RuntimeError("Library cryptography belum terpasang.")
+
+        buf = io.BytesIO()
+        files_to_pack = [
+            ".env",
+            ".vault.key",
+            "vps_nodes.enc",
+            "whitelist.json",
+            "audit_state_v3.json",
+            "ports_baseline.json",
+            "panic_state.json",
+            "auth_keys_whitelist.json",
+            "backup_state.json",
+        ]
+        packed_list = []
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+            for fname in files_to_pack:
+                fp = os.path.join(self.base_dir, fname)
+                if os.path.isfile(fp):
+                    zf.write(fp, fname)
+                    packed_list.append(fname)
+            # Lampirkan snapshot aturan UFW lokal
+            try:
+                rc, ufw_out = self.run_cmd(self._local_node(), "ufw status numbered 2>/dev/null || echo 'ufw unavailable'", timeout=8)
+                zf.writestr("ufw_rules_local.txt", ufw_out or "")
+                packed_list.append("ufw_rules_local.txt")
+            except Exception:
+                pass
+            zf.writestr("manifest.json", json.dumps({"version": "v6.1", "created_at": int(time.time()), "files": packed_list}, indent=2))
+
+        backup_key = Fernet.generate_key()
+        encrypted_bytes = Fernet(backup_key).encrypt(buf.getvalue())
+        ts = time.strftime("%Y%m%d-%H%M%S")
+        filename = f"vps-guard-backup-{ts}.vgbackup"
+        return encrypted_bytes, filename, backup_key.decode("ascii")
+
+    # -------------------------------------------------------------------------
+    # v6.1: MASK CLOUD-INIT, SECURITY-GUARD 5M, AUTHORIZED_KEYS AUTO-HEAL, SMART UPDATE CHECK
+    # -------------------------------------------------------------------------
+    def mask_cloud_init(self, node: dict) -> tuple[bool, str]:
+        try:
+            _, out = self.run_cmd(node, CLOUD_INIT_MASK_SCRIPT, timeout=15)
+            st = self.get_tat_status(node)
+            if not st.get("cloud_init_unmasked"):
+                return True, f"<code>cloud-init</code> berhasil di-mask & dinonaktifkan (<code>/etc/cloud/cloud-init.disabled</code>) di <b>{_esc(node['name'])}</b>."
+            return False, f"Sebagian unit cloud-init masih terdeteksi aktif ({_esc(out.strip())})."
+        except Exception as e:
+            return False, _esc(e)
+
+    def disable_auto_patch(self, node: dict) -> tuple[bool, str]:
+        cmd = "systemctl disable --now unattended-upgrades 2>/dev/null || true"
+        try:
+            rc, out = self.run_cmd(node, cmd, timeout=15)
+            return True, f"🛑 <code>unattended-upgrades</code> (Auto-Security Patch OS) dimatikan di <b>{_esc(node['name'])}</b>."
+        except Exception as e:
+            return False, _esc(e)
+
+    def run_security_guard(self, node: dict, whitelist_procs: set = None) -> list:
+        """Menjalankan security-guard (hapus backdoor, miner, siluman /tmp, & cron jahat)."""
+        wl_procs = whitelist_procs or set()
+        # Buat regex aman (hanya huruf/angka/._-+) untuk proses yang di-whitelist
+        safe_pats = []
+        for p in wl_procs:
+            clean = re.sub(r"[^A-Za-z0-9._\-+]", "", str(p).strip().lower())
+            if clean and not is_known_miner_proc(clean):
+                safe_pats.append(re.escape(clean))
+                if len(clean) > 15:
+                    safe_pats.append(re.escape(clean[:15]))
+        wl_re = "|".join(sorted(set(safe_pats)))
+        prefix = f"VG_WL_RE={shlex.quote(wl_re)}; export VG_WL_RE;\n" if wl_re else "VG_WL_RE=''; export VG_WL_RE;\n"
+        try:
+            _, out = self.run_cmd(node, prefix + SECURITY_GUARD_CLEAN_SCRIPT, timeout=25)
+            actions = []
+            for line in out.splitlines():
+                if line.startswith("ACT|"):
+                    act = line[4:].strip()
+                    if act:
+                        actions.append(act)
+            return actions
+        except Exception as e:
+            logger.debug(f"run_security_guard error ({node['name']}): {e}")
+            return []
+
+    # -------------------------------------------------------------------------
+    # WHITELIST AUTHORIZED_KEYS & AUTO-HEAL
+    # -------------------------------------------------------------------------
+    def _load_auth_keys_whitelists(self) -> dict:
+        if os.path.exists(self.auth_keys_file):
+            try:
+                with open(self.auth_keys_file, "r", encoding="utf-8") as f:
+                    return json.load(f)
+            except Exception:
+                pass
+        return {}
+
+    def _save_auth_keys_whitelists(self, data: dict):
+        try:
+            with open(self.auth_keys_file, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2)
+            try:
+                os.chmod(self.auth_keys_file, 0o600)
+            except OSError:
+                pass
+        except Exception as e:
+            logger.error(f"Gagal menyimpan auth_keys_whitelist.json: {e}")
+
+    @staticmethod
+    def _parse_valid_ssh_keys(raw_text: str) -> list:
+        keys = []
+        for line in raw_text.splitlines():
+            s = line.strip()
+            if not s or s.startswith("#"):
+                continue
+            if re.match(r"^(ssh-|ecdsa-|sk-ssh-|sk-ecdsa-)", s):
+                if s not in keys:
+                    keys.append(s)
+        return keys
+
+    @staticmethod
+    def describe_ssh_key(key_line: str) -> str:
+        parts = key_line.strip().split()
+        ktype = parts[0] if parts else "ssh-key"
+        comment = parts[2] if len(parts) >= 3 else "(tanpa label)"
+        fp = hashlib.sha256(key_line.strip().encode("utf-8", errors="ignore")).hexdigest()[:12]
+        return f"{comment} ({ktype}, #{fp})"
+
+    def get_current_ssh_keys(self, node: dict) -> list:
+        if node["type"] == "local":
+            p = "/root/.ssh/authorized_keys"
+            if not os.path.isfile(p):
+                return []
+            try:
+                with open(p, "r", encoding="utf-8", errors="ignore") as f:
+                    return self._parse_valid_ssh_keys(f.read())
+            except Exception:
+                return []
+        _, out = self.run_cmd(node, "cat /root/.ssh/authorized_keys 2>/dev/null || true", timeout=8)
+        return self._parse_valid_ssh_keys(out)
+
+    def get_auth_keys_whitelist(self, node_id: str) -> list:
+        return list(self._load_auth_keys_whitelists().get(node_id, []))
+
+    def sync_auth_keys_whitelist(self, node: dict) -> tuple[bool, list]:
+        """Menyimpan SSH key sah saat ini (kecuali backdoor dj-fleet) sebagai whitelist permanen."""
+        current = self.get_current_ssh_keys(node)
+        trusted = [k for k in current if "dj-fleet" not in k.lower()]
+        if not trusted:
+            return False, []
+        all_wl = self._load_auth_keys_whitelists()
+        all_wl[node["id"]] = trusted
+        self._save_auth_keys_whitelists(all_wl)
+        return True, trusted
+
+    def _write_authorized_keys(self, node: dict, keys: list) -> bool:
+        content = "\n".join(keys).strip() + "\n"
+        b64 = base64.b64encode(content.encode("utf-8")).decode("ascii")
+        cmd = (
+            "mkdir -p /root/.ssh && chmod 700 /root/.ssh && "
+            "chattr -ia /root/.ssh/authorized_keys 2>/dev/null || true; "
+            f"printf '%s' {shlex.quote(b64)} | base64 -d > /root/.ssh/authorized_keys.vgtmp && "
+            "mv /root/.ssh/authorized_keys.vgtmp /root/.ssh/authorized_keys && "
+            "chmod 600 /root/.ssh/authorized_keys"
+        )
+        rc, _ = self.run_cmd(node, cmd, timeout=12)
+        return rc == 0
+
+    def check_and_heal_auth_keys(self, node: dict, auto_heal: bool = True) -> dict:
+        """
+        Membandingkan /root/.ssh/authorized_keys terhadap whitelist key terpercaya.
+        Jika ada key asing (atau key sah terhapus), otomatis memulihkan jika auto_heal=True.
+        """
+        nid = node["id"]
+        current = self.get_current_ssh_keys(node)
+        all_wl = self._load_auth_keys_whitelists()
+
+        if nid not in all_wl or not all_wl[nid]:
+            # Inisialisasi awal otomatis dari key yang ada (kecuali dj-fleet)
+            clean_init = [k for k in current if "dj-fleet" not in k.lower()]
+            if clean_init:
+                all_wl[nid] = clean_init
+                self._save_auth_keys_whitelists(all_wl)
+                # Jika sebelumnya ada dj-fleet, langsung bersihkan
+                foreign_init = [k for k in current if k not in clean_init]
+                if foreign_init and auto_heal:
+                    healed = self._write_authorized_keys(node, clean_init)
+                    if healed:
+                        self.reset_audit_baseline(node)
+                    return {"status": "healed" if healed else "tampered", "trusted": clean_init, "current": clean_init if healed else current, "foreign": foreign_init, "missing": []}
+            return {"status": "ok", "trusted": clean_init, "current": current, "foreign": [], "missing": []}
+
+        trusted = all_wl[nid]
+        trusted_set = set(trusted)
+        current_set = set(current)
+        foreign = [k for k in current if k not in trusted_set]
+        missing = [k for k in trusted if k not in current_set]
+
+        if not foreign and not missing:
+            return {"status": "ok", "trusted": trusted, "current": current, "foreign": [], "missing": []}
+
+        if auto_heal:
+            healed = self._write_authorized_keys(node, trusted)
+            if healed:
+                try:
+                    self.reset_audit_baseline(node)
+                except Exception:
+                    pass
+                return {"status": "healed", "trusted": trusted, "current": trusted, "foreign": foreign, "missing": missing}
+        return {"status": "tampered", "trusted": trusted, "current": current, "foreign": foreign, "missing": missing}
+
+    def check_git_update_available(self, repo_url: str, branch: str = "main") -> tuple[bool, str, str]:
+        """Memeriksa apakah ada commit baru di GitHub dibanding .last_commit lokal."""
+        commit_file = os.path.join(self.base_dir, ".last_commit")
+        local_sha = ""
+        if os.path.isfile(commit_file):
+            try:
+                local_sha = open(commit_file, "r", encoding="utf-8").read().strip()
+            except Exception:
+                local_sha = ""
+        try:
+            res = subprocess.run(
+                ["git", "ls-remote", repo_url, f"refs/heads/{branch}"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=12,
+            )
+            if res.returncode != 0 or not res.stdout.strip():
+                return False, local_sha, ""
+            remote_sha = res.stdout.strip().split()[0]
+            if not local_sha:
+                # Simpan commit saat ini sebagai baseline agar tidak langsung restart loop saat pertama kali ON
+                with open(commit_file, "w", encoding="utf-8") as cf:
+                    cf.write(remote_sha + "\n")
+                return False, remote_sha, remote_sha
+            return (remote_sha != local_sha), local_sha, remote_sha
+        except Exception as e:
+            logger.debug(f"check_git_update_available error: {e}")
+            return False, local_sha, ""

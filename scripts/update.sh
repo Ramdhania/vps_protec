@@ -30,7 +30,10 @@ send_tg() {
 }
 
 on_error() {
-    send_tg "❌ <b>UPDATE BOT GAGAL</b>\nPeriksa log di VPS: <code>tail -n 30 /var/log/vps-guard-update.log</code>"
+    local sname
+    sname=$(grep -E "^LOCAL_VPS_NAME=" "$ENV_FILE" 2>/dev/null | tail -n 1 | cut -d"=" -f2- | tr -d "\"'\r\n")
+    [ -z "$sname" ] && sname=$(hostname)
+    send_tg "❌ <b>[${sname}] UPDATE BOT GAGAL</b>\nPeriksa log di VPS: <code>tail -n 30 /var/log/vps-guard-update.log</code>"
 }
 trap on_error ERR
 
@@ -54,6 +57,7 @@ rm -rf "$TMP_DIR"
 
 echo "=== [1/4] Mengunduh versi terbaru dari ${REPO_URL} (${REPO_BRANCH}) ==="
 git clone --depth 1 -b "$REPO_BRANCH" "$REPO_URL" "$TMP_DIR"
+COMMIT_SHA=$(git -C "$TMP_DIR" rev-parse HEAD 2>/dev/null || true)
 
 SRC_DIR="$TMP_DIR"
 if [ ! -f "${SRC_DIR}/vps_guard.py" ]; then
@@ -74,10 +78,16 @@ cp "${SRC_DIR}/vps_manager.py" "${INSTALL_DIR}/"
 cp "${SRC_DIR}/ui_helpers.py" "${INSTALL_DIR}/"
 cp "${SRC_DIR}/requirements.txt" "${INSTALL_DIR}/"
 [ -f "${SRC_DIR}/.env.example" ] && cp "${SRC_DIR}/.env.example" "${INSTALL_DIR}/"
+[ -n "$COMMIT_SHA" ] && printf '%s\n' "$COMMIT_SHA" > "${INSTALL_DIR}/.last_commit"
+
 if [ -f "${SRC_DIR}/scripts/update.sh" ]; then
     cp "${SRC_DIR}/scripts/update.sh" "${INSTALL_DIR}/update.sh"
     chmod 755 "${INSTALL_DIR}/update.sh"
     ln -sf "${INSTALL_DIR}/update.sh" /usr/local/bin/vps-guard-update
+fi
+if [ -f "${SRC_DIR}/scripts/security-guard.sh" ]; then
+    cp "${SRC_DIR}/scripts/security-guard.sh" "${INSTALL_DIR}/security-guard.sh"
+    chmod 755 "${INSTALL_DIR}/security-guard.sh"
 fi
 if [ -f "${SRC_DIR}/scripts/ssh-alert.sh" ]; then
     cp "${SRC_DIR}/scripts/ssh-alert.sh" /etc/profile.d/ssh-alert.sh
@@ -85,6 +95,10 @@ if [ -f "${SRC_DIR}/scripts/ssh-alert.sh" ]; then
 fi
 if [ -f "${SRC_DIR}/systemd/vps-guard.service" ]; then
     cp "${SRC_DIR}/systemd/vps-guard.service" /etc/systemd/system/vps-guard.service
+fi
+if [ -f "${SRC_DIR}/systemd/vps-security-guard.service" ] && [ -f "${SRC_DIR}/systemd/vps-security-guard.timer" ]; then
+    cp "${SRC_DIR}/systemd/vps-security-guard.service" /etc/systemd/system/vps-security-guard.service
+    cp "${SRC_DIR}/systemd/vps-security-guard.timer" /etc/systemd/system/vps-security-guard.timer
 fi
 
 echo "=== [3/4] Update library Python & sinkronisasi .env ==="
@@ -123,9 +137,12 @@ PYEOF
     chmod 600 "${INSTALL_DIR}/.env"
 fi
 
-echo "=== [4/4] Me-restart service vps-guard ==="
+echo "=== [4/4] Me-restart service vps-guard & security-guard timer ==="
 rm -rf "$TMP_DIR"
 systemctl daemon-reload
+if [ -f /etc/systemd/system/vps-security-guard.timer ]; then
+    systemctl enable --now vps-security-guard.timer 2>/dev/null || true
+fi
 systemctl restart vps-guard
 trap - ERR
 

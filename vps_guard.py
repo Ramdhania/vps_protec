@@ -17,6 +17,7 @@ import os
 import io
 import re
 import json
+import zipfile
 import sys
 import hmac
 import time
@@ -31,7 +32,7 @@ import threading
 import subprocess
 from datetime import datetime
 
-BOT_VERSION = "v5.3"
+BOT_VERSION = "v6.1"
 
 # =============================================================================
 # ENV LOADER & PBKDF2 PASSWORD HASHING (Tanpa dependency pihak ketiga)
@@ -137,6 +138,66 @@ if "--hash-pass" in sys.argv:
     print(hash_terminal_password(raw))
     sys.exit(0)
 
+
+def cli_restore_backup(backup_path: str):
+    from cryptography.fernet import Fernet
+    if not os.path.isfile(backup_path):
+        print(f"[ERROR] File backup tidak ditemukan: {backup_path}")
+        sys.exit(1)
+    print("=== Restore Backup Terenkripsi VPS Guard ===")
+    key_str = getpass.getpass("Masukkan Recovery Key backup: ").strip()
+    if not key_str:
+        print("❌ Recovery Key kosong.")
+        sys.exit(1)
+    try:
+        with open(backup_path, "rb") as bf:
+            enc_bytes = bf.read()
+        raw_zip = Fernet(key_str.encode("ascii")).decrypt(enc_bytes)
+    except Exception as e:
+        print(f"❌ Gagal dekripsi backup (Recovery Key salah atau file rusak): {e}")
+        sys.exit(1)
+
+    allowed_files = {
+        ".env",
+        ".vault.key",
+        "vps_nodes.enc",
+        "whitelist.json",
+        "audit_state_v3.json",
+        "ports_baseline.json",
+        "panic_state.json",
+        "auth_keys_whitelist.json",
+        "backup_state.json",
+        "ufw_rules_local.txt",
+        "manifest.json",
+    }
+    sensitive_files = {".env", ".vault.key", "vps_nodes.enc"}
+    restored = []
+    with zipfile.ZipFile(io.BytesIO(raw_zip), "r") as zf:
+        for member in zf.namelist():
+            norm = os.path.normpath(member)
+            if norm.startswith("..") or os.path.isabs(norm) or norm not in allowed_files:
+                continue
+            dest = os.path.join(BASE_DIR, norm)
+            with zf.open(member, "r") as src, open(dest, "wb") as dst:
+                dst.write(src.read())
+            if norm in sensitive_files:
+                try:
+                    os.chmod(dest, 0o600)
+                except OSError:
+                    pass
+            restored.append(norm)
+    print(f"✅ Berhasil restore {len(restored)} file ke {BASE_DIR}: {', '.join(restored)}")
+    print("Jalankan: sudo systemctl restart vps-guard")
+
+
+if "--restore" in sys.argv:
+    idx = sys.argv.index("--restore")
+    if idx + 1 >= len(sys.argv):
+        print("Gunakan: sudo /opt/vps-guard/venv/bin/python /opt/vps-guard/vps_guard.py --restore /path/file.vgbackup")
+        sys.exit(1)
+    cli_restore_backup(sys.argv[idx + 1])
+    sys.exit(0)
+
 import psutil
 import telebot
 from telebot import types
@@ -155,8 +216,14 @@ from ui_helpers import (
     build_vps_detail_keyboard,
     build_whitelist_keyboard,
     build_whitelist_delete_keyboard,
+    build_security_hub_keyboard,
+    build_auth_keys_keyboard,
+    build_panic_keyboard,
+    build_patch_keyboard,
+    build_backup_keyboard,
+    build_update_keyboard,
 )
-from vps_manager import MultiVPSManager, inspect_tat_log_line, KNOWN_ATTACKER_IPS, proc_matches_whitelist, is_known_miner_proc
+from vps_manager import MultiVPSManager, inspect_tat_log_line, KNOWN_ATTACKER_IPS, proc_matches_whitelist, is_known_miner_proc, is_protected_system_proc
 
 load_env(ENV_PATH)
 
@@ -177,12 +244,30 @@ CONN_THRESHOLD = int(os.getenv("CONN_THRESHOLD", "100"))
 BW_THRESHOLD_MBPS = float(os.getenv("BW_THRESHOLD_MBPS", "150.0"))
 AUTO_BAN_DDOS = os.getenv("AUTO_BAN_DDOS", "false").lower() == "true"
 AUTO_BLOCK_TAT = os.getenv("AUTO_BLOCK_TAT", "true").lower() == "true"
+AUTO_HEAL_WATCHDOG = os.getenv("AUTO_HEAL_WATCHDOG", "true").lower() == "true"
+AUTO_HARDEN_SSH_KEYONLY = os.getenv("AUTO_HARDEN_SSH_KEYONLY", "false").lower() == "true"
+AUTO_HEAL_AUTH_KEYS = os.getenv("AUTO_HEAL_AUTH_KEYS", "true").lower() == "true"
+AUTO_KILL_MINER = os.getenv("AUTO_KILL_MINER", "true").lower() == "true"
+AUTO_KILL_HIGH_CPU = os.getenv("AUTO_KILL_HIGH_CPU", "true").lower() == "true"
+AUTO_KILL_CPU_THRESHOLD = float(os.getenv("AUTO_KILL_CPU_THRESHOLD", "95.0"))
+SECURITY_GUARD_INTERVAL = int(os.getenv("SECURITY_GUARD_INTERVAL", "300"))
 ALERT_COOLDOWN = int(os.getenv("ALERT_COOLDOWN", "300"))
 DAILY_REPORT_HOUR = int(os.getenv("DAILY_REPORT_HOUR", "8"))
 REMOTE_POLL_INTERVAL = int(os.getenv("REMOTE_POLL_INTERVAL", "30"))
 
 REPO_URL = os.getenv("REPO_URL", "https://github.com/Ramdhania/vps_protec.git").strip()
 REPO_BRANCH = os.getenv("REPO_BRANCH", "main").strip() or "main"
+AUTO_UPDATE_BOT = os.getenv("AUTO_UPDATE_BOT", "false").lower() == "true"
+AUTO_UPDATE_INTERVAL_HOURS = max(1, int(os.getenv("AUTO_UPDATE_INTERVAL_HOURS", "24")))
+
+# Auto-Backup: jadwal HANYA bisa diset saat ON; jika ON tapi interval=0 -> otomatis dianggap OFF
+AUTO_BACKUP_ENABLED = os.getenv("AUTO_BACKUP_ENABLED", "false").lower() == "true"
+AUTO_BACKUP_INTERVAL_SEC = max(0, int(os.getenv("AUTO_BACKUP_INTERVAL_SEC", "0") or 0))
+AUTO_BACKUP_LABEL = os.getenv("AUTO_BACKUP_LABEL", "").strip()
+if AUTO_BACKUP_ENABLED and AUTO_BACKUP_INTERVAL_SEC <= 0:
+    AUTO_BACKUP_ENABLED = False
+    AUTO_BACKUP_LABEL = ""
+BACKUP_STATE_FILE = os.path.join(BASE_DIR, "backup_state.json")
 
 TERMINAL_PASSWORD_HASH = os.getenv("TERMINAL_PASSWORD_HASH", "").strip()
 TERMINAL_PASSWORD = os.getenv("TERMINAL_PASSWORD", "").strip()
@@ -244,7 +329,16 @@ last_bw_alert = {}
 last_ddos_alert = {}
 last_miner_port_alert = {}
 last_tat_alert = {}
+last_watchdog_alert = {}
+last_stealth_alert = {}
+last_port_alert = {}
 last_stranger_alert = {}
+node_health_state = {}  # nid -> {"fails": int, "down": bool, "down_since": float}
+prev_remote_net = {}    # nid -> (timestamp, rx_bytes, tx_bytes)
+high_cpu_proc_streaks = {}  # (nid, pid) -> consecutive count >= AUTO_KILL_CPU_THRESHOLD
+last_sec_guard_run = {}     # nid -> timestamp
+last_autokill_alert = {}    # key -> timestamp
+last_auto_update_check = time.time()
 ban_history_timestamps = []
 tat_status_cache = {}  # node_id -> (timestamp, status_dict)
 
@@ -267,6 +361,14 @@ add_vps_wizard = {
 
 wl_wizard = {
     "kind": None,  # proc | port | ip
+}
+
+rename_vps_wizard = {
+    "node_id": None,
+}
+
+backup_wizard = {
+    "awaiting_interval": False,
 }
 
 whitelist_data = {
@@ -370,7 +472,12 @@ def register_bot_commands():
         types.BotCommand("start", "Buka Dashboard Utama VPS Guard"),
         types.BotCommand("menu", "Tampilkan Menu Tombol Interaktif"),
         types.BotCommand("status", "Cek CPU, RAM, Disk & Uptime"),
-        types.BotCommand("tat", "Status Live & Proteksi TAT Agent"),
+        types.BotCommand("tat", "Cloud Agents & Proteksi TAT Agent"),
+        types.BotCommand("security", "Security Hub (Siluman/Port/Watchdog/Patch)"),
+        types.BotCommand("keys", "Whitelist authorized_keys & Auto-Heal"),
+        types.BotCommand("guard", "Jalankan Security-Guard Bersih Instan"),
+        types.BotCommand("panic", "Panic Mode / Lockdown SSH 1-Klik"),
+        types.BotCommand("backup", "Backup Terenkripsi Konfigurasi Bot"),
         types.BotCommand("top", "Top 5 Proses CPU (Deteksi Miner)"),
         types.BotCommand("net", "Monitor Traffic Bandwidth Real-Time"),
         types.BotCommand("conn", "Daftar Koneksi IP & Status Keamanan"),
@@ -405,16 +512,98 @@ def lock_terminal_session():
         term_state["node_id"] = None
 
 
-def reset_wizards(lock_terminal: bool = True):
+def is_auto_backup_effective() -> bool:
+    """Auto-Backup hanya aktif jika ON DAN jadwal interval sudah diset (> 0)."""
+    return bool(AUTO_BACKUP_ENABLED and AUTO_BACKUP_INTERVAL_SEC > 0)
+
+
+def enforce_auto_backup_rule():
+    """Jika Auto-Backup ON tetapi jadwal belum diset (0), otomatis kembalikan ke OFF."""
+    global AUTO_BACKUP_ENABLED, AUTO_BACKUP_LABEL
+    if AUTO_BACKUP_ENABLED and AUTO_BACKUP_INTERVAL_SEC <= 0:
+        AUTO_BACKUP_ENABLED = False
+        AUTO_BACKUP_LABEL = ""
+        update_env_key("AUTO_BACKUP_ENABLED", "false")
+        update_env_key("AUTO_BACKUP_INTERVAL_SEC", "0")
+        update_env_key("AUTO_BACKUP_LABEL", "")
+
+
+def parse_backup_interval(raw_text: str) -> tuple[bool, int, str]:
+    """
+    Parse input jadwal backup (jam atau hari).
+    Mendukung: 6j, 6 jam, 12h, 12 hours, 1d, 1 hari, 3 hari, 7 days.
+    Batas aman: minimal 1 jam, maksimal 365 hari.
+    """
+    s = raw_text.strip().lower()
+    m = re.match(r"^(\d+)\s*(j|jam|h|hr|hour|hours|d|hari|day|days)$", s)
+    if not m:
+        return False, 0, "Format tidak dikenali. Contoh valid: <code>6 jam</code>, <code>6j</code>, <code>1 hari</code>, <code>3d</code>."
+    num = int(m.group(1))
+    unit = m.group(2)
+    if num <= 0:
+        return False, 0, "Angka harus lebih dari 0."
+    if unit in ("j", "jam", "h", "hr", "hour", "hours"):
+        if num > 8760:
+            return False, 0, "Maksimal 8760 jam (365 hari)."
+        return True, num * 3600, f"{num} Jam"
+    if num > 365:
+        return False, 0, "Maksimal 365 hari."
+    return True, num * 86400, f"{num} Hari"
+
+
+def get_last_auto_backup_ts() -> float:
+    if os.path.isfile(BACKUP_STATE_FILE):
+        try:
+            with open(BACKUP_STATE_FILE, "r", encoding="utf-8") as f:
+                return float(json.load(f).get("last_backup_ts", 0.0))
+        except Exception:
+            pass
+    return 0.0
+
+
+def set_last_auto_backup_ts(ts: float):
+    try:
+        with open(BACKUP_STATE_FILE, "w", encoding="utf-8") as f:
+            json.dump({"last_backup_ts": float(ts)}, f, indent=2)
+    except Exception as e:
+        logger.error(f"Gagal menyimpan backup_state.json: {e}")
+
+
+def send_encrypted_backup_now(is_auto: bool = False) -> tuple[bool, str]:
+    try:
+        enc_bytes, fname, rec_key = manager.create_encrypted_backup()
+        bio = io.BytesIO(enc_bytes)
+        bio.name = fname
+        local_n = manager.get_node("local")
+        tag = f"AUTO-BACKUP ({AUTO_BACKUP_LABEL})" if is_auto else "BACKUP TERENKRIPSI SIAP"
+        caption = (
+            f"💾 <b>[{esc(local_n['name'])}] {esc(tag)}</b>\n"
+            f"🔑 <b>Recovery Key (tap untuk lihat):</b>\n"
+            f'<span class="tg-spoiler"><code>{esc(rec_key)}</code></span>\n\n'
+            f"<i>Restore di VPS baru:</i>\n"
+            f"<code>sudo /opt/vps-guard/venv/bin/python /opt/vps-guard/vps_guard.py --restore {esc(fname)}</code>"
+        )
+        bot.send_document(ADMIN_CHAT_ID, bio, caption=caption)
+        set_last_auto_backup_ts(time.time())
+        return True, fname
+    except Exception as e:
+        return False, str(e)
+
+
+def reset_wizards(lock_terminal: bool = True, keep_backup_pending: bool = False):
     with state_lock:
         add_vps_wizard["step"] = None
         add_vps_wizard["data"] = {}
         wl_wizard["kind"] = None
+        rename_vps_wizard["node_id"] = None
+        backup_wizard["awaiting_interval"] = False
         term_state["awaiting_pw"] = False
         term_state["mode_active"] = False
         if lock_terminal:
             term_state["unlocked_until"] = 0.0
             term_state["node_id"] = None
+    if not keep_backup_pending:
+        enforce_auto_backup_rule()
 
 
 def _extract_valid_ip(candidate: str) -> str | None:
@@ -448,9 +637,11 @@ def notify_stranger(user, action_desc: str):
         last_stranger_alert[uid] = now
     uname = f"@{user.username}" if (user and user.username) else "(tidak ada username)"
     fname = f"{user.first_name or ''} {user.last_name or ''}".strip() if user else "Unknown"
+    local_n = manager.get_node("local")
     card = format_card(
-        "🚨 PERCOBAAN AKSES BOT ASING",
+        f"🚨 [{esc(local_n['name'])}] AKSES BOT ASING",
         "Seseorang selain Admin mencoba mengakses bot",
+        f"{node_label_line(local_n)}\n"
         f"• <b>User ID:</b> <code>{uid}</code>\n"
         f"• <b>Nama:</b> {esc(fname)}\n"
         f"• <b>Username:</b> <code>{esc(uname)}</code>\n"
@@ -559,6 +750,11 @@ def fmt_uptime(sec: int) -> str:
     return f"{days}h {hours}j {mins}m"
 
 
+def node_label_line(node: dict) -> str:
+    """Identitas seragam server untuk ditampilkan di setiap notifikasi."""
+    return f"• <b>VPS:</b> <code>{esc(node['name'])}</code> (<code>{esc(node['host'])}</code>)"
+
+
 # =============================================================================
 # TAT INTRUSION AUTO-BLOCK HANDLER
 # =============================================================================
@@ -602,7 +798,7 @@ def handle_tat_intrusion(node: dict, reason: str, task_id: str = "-", ips: list 
         actions.append("⚠️ Mode Auto-Block TAT sedang OFF. Klik tombol di bawah untuk mematikan manual!")
 
     body_lines = [
-        f"• <b>Server:</b> <code>{esc(node['name'])}</code>",
+        node_label_line(node),
         f"• <b>Deteksi:</b> {esc(reason)}",
         f"• <b>Task ID:</b> <code>{esc(task_id)}</code>",
     ]
@@ -623,8 +819,8 @@ def handle_tat_intrusion(node: dict, reason: str, task_id: str = "-", ips: list 
     )
 
     card = format_card(
-        f"🚨 SERANGAN AKSES ROOT TAT_AGENT — {esc(node['name'])}",
-        "Auto-Proteksi Anti-TAT Terpicu!",
+        f"🚨 [{esc(node['name'])}] SERANGAN ROOT TAT_AGENT",
+        f"VPS: {esc(node['name'])} ({esc(node['host'])}) • Auto-Proteksi Anti-TAT",
         "\n".join(body_lines),
         datetime.now().strftime("⏱️ %d %b %Y • %H:%M:%S"),
     )
@@ -643,23 +839,30 @@ def get_dashboard_view() -> tuple[str, types.InlineKeyboardMarkup]:
 
     tat_st = get_cached_tat_status(active, force_live=False)
     auto_tat = "ON ✅" if AUTO_BLOCK_TAT else "OFF ❌"
+    auto_wd = "ON ✅" if AUTO_HEAL_WATCHDOG else "OFF ❌"
+    panic_st = manager.get_panic_state(active["id"])
+    panic_active = bool(panic_st.get("active"))
+    panic_line = "• <b>🚨 Panic Mode:</b> <b>AKTIF (SSH Terkunci!)</b>\n" if panic_active else ""
 
     body = (
         f"• <b>Server Aktif:</b> <code>{esc(active['name'])}</code>\n"
         f"• <b>Koneksi:</b> <code>{esc(mode_tag)}</code>\n"
         f"• <b>Total Server:</b> <code>{len(nodes)} VPS</code> terhubung\n"
-        f"• <b>TAT Agent (Live):</b> {tat_st['badge']}  <i>(Auto-Block: {auto_tat})</i>\n"
-        f"• <b>Terminal Bot:</b> {term_status}\n"
+        f"{panic_line}"
+        f"• <b>Cloud Agents:</b> {tat_st['badge']}  <i>(Auto-TAT: {auto_tat})</i>\n"
+        f"• <b>Auto-Kill:</b> Miner {'ON' if AUTO_KILL_MINER else 'OFF'} | CPU≥{int(AUTO_KILL_CPU_THRESHOLD)}% {'ON' if AUTO_KILL_HIGH_CPU else 'OFF'}\n"
+        f"• <b>Auto-Backup:</b> {'🟢 ' + esc(AUTO_BACKUP_LABEL) if is_auto_backup_effective() else '🔴 OFF'}  |  <b>Auto-Update:</b> {'🟢 ON' if AUTO_UPDATE_BOT else '🔴 OFF'}\n"
+        f"• <b>Watchdog:</b> {auto_wd}  |  <b>Terminal:</b> {term_status}\n"
         f"• <b>Blokir (24j):</b> <code>{get_bans_last_24h()} IP</code>\n\n"
-        f"<blockquote>💡 Pilih menu di bawah untuk memantau server aktif. Ketik <code>/</code> untuk melihat daftar cepat semua perintah.</blockquote>"
+        f"<blockquote>💡 Pilih menu di bawah atau buka <b>🧰 Security Hub</b> untuk scan siluman, port baru, watchdog, & patch OS.</blockquote>"
     )
     text = format_card(
         f"🛡️ VPS GUARD PRO  •  {BOT_VERSION}",
-        "Multi-VPS Security & Anti-TAT Console",
+        "Multi-VPS Hardened Security Console",
         body,
         datetime.now().strftime("⏱️ %d %b %Y • %H:%M"),
     )
-    kb = build_dashboard_keyboard(active["name"], len(nodes), unlocked, tat_st["badge"])
+    kb = build_dashboard_keyboard(active["name"], len(nodes), unlocked, tat_st["badge"], panic_active)
     return text, kb
 
 
@@ -683,12 +886,31 @@ def get_tat_view(node: dict) -> tuple[str, types.InlineKeyboardMarkup]:
     else:
         lines.append("\n✅ <b>Cek Backdoor TAT:</b> Bersih (tidak ada <code>dj-fleet</code>, <code>00-000-dj.conf</code>, atau <code>svc-cache</code>).")
 
+    other_agents = st.get("other_agents", [])
+    if other_agents:
+        ag_lines = []
+        for ag in other_agents:
+            ic = "🔴" if ag["is_active"] else ("🟢" if ag["is_masked"] else "🟡")
+            ag_lines.append(f"  {ic} <code>{esc(ag['name'])}</code> — {esc(ag['active'])} ({esc(ag['enabled'])})")
+        lines.append("\n<b>☁️ Cloud Agent Lain Terdeteksi:</b>\n" + "\n".join(ag_lines))
+    else:
+        lines.append("\n✅ <b>Cloud Agent Lain:</b> Tidak ada (<code>aliyun</code>, <code>qemu-guest-agent</code>, <code>ssm</code>, dll. bersih).")
+
+    ci_st = st.get("cloud_init_state", "missing")
+    if ci_st == "masked":
+        ci_txt = "🟢 MASKED & DISABLED (Aman)"
+    elif ci_st == "unmasked":
+        ci_txt = "🟡 AKTIF / BELUM DI-MASK (Bisa menimpa SSH key saat reboot)"
+    else:
+        ci_txt = "🟢 Tidak Terpasang"
+    lines.append(f"• <b>cloud-init:</b> {ci_txt}")
+
     if st["is_active"]:
         lines.append("\n<blockquote>⚠️ <b>PERINGATAN:</b> <code>tat_agent</code> masih aktif! Klik tombol <b>🛑 Matikan & Mask tat_agent</b> di bawah sekarang untuk menutup celah eksekusi root jarak jauh.</blockquote>")
 
     text = format_card(
-        f"🛡️ TAT AGENT GUARD (LIVE) — {esc(node['name'])}",
-        "Proteksi Anti-Backdoor Tencent Cloud TAT API",
+        f"🛡️ CLOUD AGENT GUARD (LIVE) — {esc(node['name'])}",
+        "Proteksi Tencent TAT & Multi-Cloud Remote-Exec Agent",
         "\n".join(lines),
         datetime.now().strftime("Live check %H:%M:%S"),
     )
@@ -698,6 +920,8 @@ def get_tat_view(node: dict) -> tuple[str, types.InlineKeyboardMarkup]:
         is_masked=st["is_masked"],
         has_artifacts=bool(st["artifacts"]),
         auto_block=AUTO_BLOCK_TAT,
+        other_active_count=st.get("other_active_count", 0),
+        cloud_init_unmasked=st.get("cloud_init_unmasked", False),
     )
     return text, kb
 
@@ -920,6 +1144,10 @@ def get_audit_view(node: dict) -> tuple[str, types.InlineKeyboardMarkup]:
         "etc_passwd": "Daftar User (/etc/passwd)",
         "etc_crontab": "System Cron (/etc/crontab)",
         "root_crontab": "Root Crontab (crontab -l)",
+        "sshd_config_d": "SSH Config (/etc/ssh/sshd_config.d)",
+        "systemd_units": "Systemd Services & Timers (/etc/systemd/system)",
+        "cron_d": "Cron Directory (/etc/cron.d)",
+        "sudoers": "Sudoers (/etc/sudoers & sudoers.d)",
     }
     changed_keys = {c[0] for c in changes}
     lines = []
@@ -973,25 +1201,316 @@ def get_whitelist_view() -> tuple[str, types.InlineKeyboardMarkup]:
     return text, build_whitelist_keyboard(has_items)
 
 
-def get_update_view() -> tuple[str, types.InlineKeyboardMarkup]:
+def get_security_hub_view(node: dict) -> tuple[str, types.InlineKeyboardMarkup]:
+    wd = manager.get_watchdog_status(node)
+    if not wd.get("online"):
+        text = format_card(
+            f"🔴 SERVER OFFLINE — {esc(node['name'])}",
+            f"{esc(node['host'])}:{node['port']}",
+            f"<blockquote>Gagal terhubung ke VPS:\n<code>{esc(wd.get('error', 'offline'))}</code></blockquote>",
+        )
+        return text, build_back_refresh_keyboard("m:sec")
+
+    ufw_ic = "🟢" if wd["ufw"] == "active" else "🔴"
+    f2b_ic = "🟢" if wd["f2b_active"] == "active" else "🔴"
+    ssh_ic = "🟢" if wd["ssh_pw"] == "no" else ("🔴" if wd["ssh_pw"] == "yes" else "🟡")
+    panic_st = manager.get_panic_state(node["id"])
+    panic_txt = "🔴 AKTIF (Lockdown)" if panic_st.get("active") else "🟢 Normal"
+
+    ak_wl_cnt = len(manager.get_auth_keys_whitelist(node["id"]))
     body = (
-        f"• <b>Versi Saat Ini:</b> <code>{BOT_VERSION}</code>\n"
-        f"• <b>Sumber Repo:</b> <code>{esc(REPO_URL)}</code>\n"
-        f"• <b>Branch:</b> <code>{esc(REPO_BRANCH)}</code>\n\n"
-        f"<blockquote>💡 Update akan mengunduh script terbaru dari GitHub, menyinkronkan library & <code>.env</code> tanpa menghapus token/password/daftar VPS Anda, lalu me-restart bot otomatis.</blockquote>"
+        f"<b>🛡️ Ringkasan Pertahanan ({esc(node['name'])}):</b>\n"
+        f"• {ufw_ic} <b>UFW Firewall:</b> <code>{esc(wd['ufw'].upper())}</code>\n"
+        f"• {f2b_ic} <b>Fail2Ban:</b> <code>{esc(wd['f2b_active'].upper())}</code> ({esc(wd['f2b_enabled'])})\n"
+        f"• {ssh_ic} <b>SSH Password Login:</b> <code>{esc(wd['ssh_pw'].upper())}</code> (Port <code>{wd['ssh_port']}</code>)\n"
+        f"• 🔑 <b>SSH Keys Auto-Heal:</b> {'🟢 ON' if AUTO_HEAL_AUTH_KEYS else '🔴 OFF'} (<code>{ak_wl_cnt}</code> key terpercaya)\n"
+        f"• 🤖 <b>Auto-Kill Miner:</b> {'🟢 ON' if AUTO_KILL_MINER else '🔴 OFF'} | <b>CPU≥{int(AUTO_KILL_CPU_THRESHOLD)}%:</b> {'🟢 ON' if AUTO_KILL_HIGH_CPU else '🔴 OFF'}\n"
+        f"• 🧹 <b>Security-Guard:</b> Otomatis tiap <code>{SECURITY_GUARD_INTERVAL // 60} menit</code>\n"
+        f"• <b>Panic Mode:</b> {panic_txt}"
     )
     text = format_card(
-        "⬆️ UPDATE VPS GUARD BOT",
-        "Auto-Update dari GitHub Repository",
+        f"🧰 SECURITY HUB — {esc(node['name'])}",
+        f"VPS: {esc(node['name'])} ({esc(node['host'])})",
         body,
-        "Atau jalankan di terminal VPS: vps-guard-update",
+        datetime.now().strftime("⏱️ %H:%M:%S"),
+    )
+    return text, build_security_hub_keyboard(
+        node["id"],
+        AUTO_HEAL_WATCHDOG,
+        AUTO_KILL_MINER,
+        AUTO_KILL_HIGH_CPU,
+        AUTO_KILL_CPU_THRESHOLD,
+    )
+
+
+def get_watchdog_view(node: dict) -> tuple[str, types.InlineKeyboardMarkup]:
+    wd = manager.get_watchdog_status(node)
+    if not wd.get("online"):
+        return format_card("🛡️ WATCHDOG", esc(node["name"]), f"❌ Offline: <code>{esc(wd.get('error', ''))}</code>"), build_back_refresh_keyboard("m:sec")
+
+    ufw_ic = "🟢" if wd["ufw"] == "active" else "🔴"
+    f2b_ic = "🟢" if wd["f2b_active"] == "active" else "🔴"
+    ssh_ic = "🟢" if wd["ssh_pw"] == "no" else ("🔴" if wd["ssh_pw"] == "yes" else "🟡")
+    auto_txt = "🟢 ON (Otomatis pulihkan UFW & Fail2Ban jika dimatikan)" if AUTO_HEAL_WATCHDOG else "🔴 OFF"
+
+    lines = [
+        node_label_line(node),
+        f"• {ufw_ic} <b>UFW Firewall:</b> <code>{esc(wd['ufw'].upper())}</code>",
+        f"• {f2b_ic} <b>Fail2Ban:</b> <code>{esc(wd['f2b_active'].upper())}</code> (enabled: <code>{esc(wd['f2b_enabled'])}</code>)",
+        f"• {ssh_ic} <b>SSH PasswordAuth:</b> <code>{esc(wd['ssh_pw'].upper())}</code> (Port <code>{wd['ssh_port']}</code>)",
+        f"• 🔑 <b>SSH Authorized Keys:</b> <code>{wd['auth_keys']}</code> key terdaftar",
+        f"• 🤖 <b>Auto-Heal Watchdog:</b> {auto_txt}",
+    ]
+    if wd["issues"]:
+        lines.append("\n<b>⚠️ Masalah Terdeteksi:</b>\n" + "\n".join(f"  • {esc(i)}" for i in wd["issues"]))
+    else:
+        lines.append("\n✅ <b>Semua pertahanan inti dalam kondisi aman & aktif.</b>")
+
+    text = format_card(
+        f"🛡️ ANTI-TAMPER WATCHDOG — {esc(node['name'])}",
+        "Proteksi UFW, Fail2Ban, & SSH Hardening",
+        "\n".join(lines),
     )
     kb = types.InlineKeyboardMarkup(row_width=2)
+    if wd["ufw"] != "active" or wd["f2b_active"] != "active":
+        kb.add(types.InlineKeyboardButton("🛠️ Pulihkan UFW & Fail2Ban", callback_data=f"sec:wdheal:{node['id']}"))
+    if wd["ssh_pw"] == "yes":
+        kb.add(types.InlineKeyboardButton("🔒 Matikan Password SSH Sekarang", callback_data=f"sec:wdssh:{node['id']}"))
     kb.add(
-        types.InlineKeyboardButton("⬆️ Ya, Update Sekarang", callback_data="upd:confirm"),
+        types.InlineKeyboardButton(
+            f"🔑 Auto-SSH Key-Only: {'ON ✅' if AUTO_HARDEN_SSH_KEYONLY else 'OFF ❌'}",
+            callback_data="sec:sshtoggle",
+        )
+    )
+    kb.add(
+        types.InlineKeyboardButton("⬅️ Security Hub", callback_data="m:sec"),
         types.InlineKeyboardButton("🏠 Dashboard", callback_data="m:home"),
     )
     return text, kb
+
+
+
+def get_auth_keys_view(node: dict) -> tuple[str, types.InlineKeyboardMarkup]:
+    nid = node["id"]
+    try:
+        current = manager.get_current_ssh_keys(node)
+    except Exception as e:
+        return format_card("🔑 SSH KEYS GUARD", esc(node["name"]), f"❌ Error: <code>{esc(e)}</code>"), build_back_refresh_keyboard("m:sec")
+
+    trusted = manager.get_auth_keys_whitelist(nid)
+    trusted_set = set(trusted)
+    foreign = [k for k in current if k not in trusted_set] if trusted else []
+    missing = [k for k in trusted if k not in set(current)] if trusted else []
+
+    t_lines = [f"  ✅ <code>{esc(manager.describe_ssh_key(k))}</code>" for k in trusted[:6]] or ["  <i>(belum disinkronkan — klik Sync Key Saat Ini)</i>"]
+    lines = [
+        node_label_line(node),
+        f"• <b>Auto-Heal authorized_keys:</b> {'🟢 ON (Otomatis hapus key asing & pulihkan key Anda)' if AUTO_HEAL_AUTH_KEYS else '🔴 OFF'}",
+        f"• <b>Key Aktif di Server:</b> <code>{len(current)}</code> | <b>Key Whitelist:</b> <code>{len(trusted)}</code>",
+        "\n<b>🔑 Daftar Whitelist SSH Key Terpercaya:</b>\n" + "\n".join(t_lines),
+    ]
+    if foreign:
+        f_lines = "\n".join(f"  🚨 <code>{esc(manager.describe_ssh_key(k))}</code>" for k in foreign[:5])
+        lines.append(f"\n<b>⚠️ Key Asing Terdeteksi ({len(foreign)}):</b>\n{f_lines}")
+    if missing:
+        lines.append(f"\n⚠️ <b>{len(missing)}</b> key terpercaya hilang dari server!")
+    if not foreign and not missing and trusted:
+        lines.append("\n✅ <b>authorized_keys cocok 100% dengan Whitelist Anda.</b>")
+
+    text = format_card(
+        f"🔑 SSH AUTHORIZED_KEYS GUARD — {esc(node['name'])}",
+        "Whitelist Key Terpercaya & Auto-Heal",
+        "\n".join(lines),
+    )
+    return text, build_auth_keys_keyboard(nid, AUTO_HEAL_AUTH_KEYS, bool(trusted))
+
+
+def get_stealth_view(node: dict) -> tuple[str, types.InlineKeyboardMarkup]:
+    wl_procs, _, _ = get_whitelist_sets()
+    findings = manager.scan_stealth_processes(node, wl_procs)
+    nid = node["id"]
+
+    if not findings:
+        body = (
+            f"{node_label_line(node)}\n\n"
+            "✅ <b>Bersih!</b> Tidak ditemukan proses mencurigakan yang berjalan dari <code>/tmp</code>, <code>/dev/shm</code>, folder tersembunyi (<code>/.</code>), binary <code>(deleted)</code>, maupun nama miner dikenal."
+        )
+    else:
+        blocks = [node_label_line(node)]
+        for idx, f in enumerate(findings[:8], 1):
+            blocks.append(
+                f"<b>{idx}.</b> <code>{esc(f['name'])}</code> (PID <code>{f['pid']}</code>)\n"
+                f"   • <b>Path:</b> <code>{esc(f['exe'][:80])}</code>\n"
+                f"   • <b>Alasan:</b> {esc(f['reason'])}"
+            )
+        body = "\n\n".join(blocks)
+
+    text = format_card(
+        f"🕵️ SCAN PROSES SILUMAN — {esc(node['name'])}",
+        "Deteksi /tmp, /dev/shm, hidden dot-path & binary (deleted)",
+        body,
+    )
+    kb = types.InlineKeyboardMarkup(row_width=2)
+    for f in findings[:4]:
+        row = [types.InlineKeyboardButton(f"🔪 Kill PID {f['pid']}", callback_data=f"k:{nid}:{f['pid']}")]
+        clean_p = re.sub(r"[^A-Za-z0-9._\-+]", "", f["name"])[:24]
+        if clean_p and not is_known_miner_proc(clean_p):
+            row.append(types.InlineKeyboardButton(f"✅ Abaikan {clean_p[:11]}", callback_data=f"wl:ap:{clean_p}"))
+        kb.add(*row)
+    kb.add(
+        types.InlineKeyboardButton("🔄 Scan Ulang", callback_data=f"sec:stealth:{nid}"),
+        types.InlineKeyboardButton("⬅️ Security Hub", callback_data="m:sec"),
+    )
+    return text, kb
+
+
+def get_ports_view(node: dict) -> tuple[str, types.InlineKeyboardMarkup]:
+    wl_procs, _, _ = get_whitelist_sets()
+    nid = node["id"]
+    try:
+        new_items, current = manager.check_new_listen_ports(node, wl_procs)
+    except Exception as e:
+        return format_card("🔓 PORT LISTEN", esc(node["name"]), f"❌ Error: <code>{esc(e)}</code>"), build_back_refresh_keyboard("m:sec")
+
+    new_keys = {p["key"] for p in new_items}
+    lines = [node_label_line(node), f"• <b>Total Port LISTEN:</b> <code>{len(current)}</code>  |  <b>Baru:</b> <code>{len(new_items)}</code>\n"]
+    for p in current[:20]:
+        tag = "🚨 <b>BARU!</b> " if p["key"] in new_keys else "✅ "
+        pid_s = f" (PID {p['pid']})" if p["pid"] else ""
+        lines.append(f"{tag}<code>{p['proto'].upper()}/{p['port']}</code> — <code>{esc(p['name'])}</code>{pid_s}")
+    if len(current) > 20:
+        lines.append(f"<i>...dan {len(current) - 20} port lainnya.</i>")
+
+    text = format_card(
+        f"🔓 MONITOR PORT LISTEN — {esc(node['name'])}",
+        "Deteksi Port Server Baru (Bind Shell / Rogue Proxy)",
+        "\n".join(lines),
+    )
+    kb = types.InlineKeyboardMarkup(row_width=2)
+    for p in new_items[:3]:
+        if p["pid"] > 1:
+            kb.add(types.InlineKeyboardButton(f"🔪 Kill {p['name'][:10]} (:{p['port']})", callback_data=f"k:{nid}:{p['pid']}"))
+    if new_items:
+        kb.add(types.InlineKeyboardButton("✅ Tandai Semua Port Aman (Reset Baseline)", callback_data=f"sec:portsrst:{nid}"))
+    kb.add(
+        types.InlineKeyboardButton("🔄 Refresh", callback_data=f"sec:ports:{nid}"),
+        types.InlineKeyboardButton("⬅️ Security Hub", callback_data="m:sec"),
+    )
+    return text, kb
+
+
+def get_patch_view(node: dict) -> tuple[str, types.InlineKeyboardMarkup]:
+    st = manager.get_patch_status(node)
+    if not st.get("online"):
+        return format_card("🩹 SECURITY PATCH OS", esc(node["name"]), f"❌ Error: <code>{esc(st.get('error', ''))}</code>"), build_back_refresh_keyboard("m:sec")
+
+    ua_ic = "🟢 AKTIF" if st["ua_active"] else "🟡 NONAKTIF"
+    reb_txt = "⚠️ Ya (disarankan reboot setelah update)" if st["reboot_req"] else "✅ Tidak"
+    body = (
+        f"{node_label_line(node)}\n\n"
+        f"• <b>Update Paket Tersedia:</b> <code>{st['total_upg']}</code> paket\n"
+        f"• <b>Security Update:</b> <code>{st['sec_upg']}</code> paket\n"
+        f"• <b>Auto-Security Patch (unattended-upgrades):</b> {ua_ic}\n"
+        f"• <b>Perlu Reboot:</b> {reb_txt}\n\n"
+        f"<blockquote>💡 Menjaga paket sistem & OpenSSH tetap terbaru menutup celah keamanan kernel/SSH.</blockquote>"
+    )
+    text = format_card(
+        f"🩹 SECURITY PATCH OS — {esc(node['name'])}",
+        "Manajemen Update Keamanan Ubuntu/Debian",
+        body,
+    )
+    return text, build_patch_keyboard(node["id"], st["ua_active"])
+
+
+def get_panic_view(node: dict) -> tuple[str, types.InlineKeyboardMarkup]:
+    nid = node["id"]
+    pst = manager.get_panic_state(nid)
+    is_panic = bool(pst.get("active"))
+    _, _, wl_ips = get_whitelist_sets()
+    wl_txt = ", ".join(f"<code>{esc(x)}</code>" for x in sorted(wl_ips)) if wl_ips else "<i>(belum ada — tambahkan IP Anda di ✅ Whitelist jika tetap ingin bisa SSH)</i>"
+
+    if is_panic:
+        allowed_txt = ", ".join(f"<code>{esc(x)}</code>" for x in pst.get("allowed_ips", [])) or "<i>Semua SSH publik diblokir</i>"
+        body = (
+            f"{node_label_line(node)}\n\n"
+            f"• <b>Status:</b> 🔴 <b>PANIC MODE AKTIF (LOCKDOWN)</b>\n"
+            f"• <b>Port SSH Terkunci:</b> <code>{pst.get('ssh_port', 22)}/tcp</code>\n"
+            f"• <b>IP Diizinkan:</b> {allowed_txt}\n\n"
+            f"<blockquote>✅ Klik <b>NONAKTIFKAN PANIC MODE</b> di bawah jika kondisi sudah aman untuk membuka akses SSH kembali.</blockquote>"
+        )
+    else:
+        body = (
+            f"{node_label_line(node)}\n\n"
+            f"• <b>Status:</b> 🟢 Normal\n"
+            f"• <b>IP Whitelist Anda:</b> {wl_txt}\n\n"
+            f"<b>Apa yang dilakukan Panic Mode?</b>\n"
+            f"1. Memutus paksa (<b>Kick</b>) semua sesi SSH aktif.\n"
+            f"2. Mengunci sesi Terminal bot seketika.\n"
+            f"3. Menutup port SSH dari seluruh publik via UFW (hanya mengizinkan IP Whitelist & server bot utama).\n\n"
+            f"<blockquote>⚠️ Anda tetap bisa mengontrol & membuka lockdown kapan saja lewat bot Telegram ini.</blockquote>"
+        )
+
+    text = format_card(
+        f"🚨 PANIC MODE / LOCKDOWN — {esc(node['name'])}",
+        "Tombol Darurat 1-Klik Saat Terjadi Pembobolan",
+        body,
+    )
+    return text, build_panic_keyboard(nid, is_panic)
+
+
+def get_backup_view() -> tuple[str, types.InlineKeyboardMarkup]:
+    local_n = manager.get_node("local")
+    last_ts = get_last_auto_backup_ts()
+    last_str = datetime.fromtimestamp(last_ts).strftime("%d %b %Y %H:%M") if last_ts > 0 else "Belum pernah"
+
+    if is_auto_backup_effective():
+        next_ts = (last_ts + AUTO_BACKUP_INTERVAL_SEC) if last_ts > 0 else (time.time() + AUTO_BACKUP_INTERVAL_SEC)
+        next_str = datetime.fromtimestamp(next_ts).strftime("%d %b %Y %H:%M")
+        auto_status = f"🟢 <b>AKTIF</b> — Setiap <code>{esc(AUTO_BACKUP_LABEL)}</code>"
+        extra_note = f"• <b>Backup Terakhir:</b> <code>{last_str}</code>\n• <b>Jadwal Berikutnya:</b> <code>{next_str}</code>"
+    elif AUTO_BACKUP_ENABLED:
+        auto_status = "🟡 <b>MENUNGGU JADWAL</b> (<i>Belum diset = OFF!</i>)"
+        extra_note = (
+            f"• <b>Backup Terakhir:</b> <code>{last_str}</code>\n\n"
+            f"<blockquote>⚠️ Pilih jadwal di bawah (<b>6 Jam</b>, <b>12 Jam</b>, <b>1–7 Hari</b>, atau <b>Custom</b>). Jika Anda keluar tanpa memilih jadwal, Auto-Backup otomatis dianggap <b>OFF</b>.</blockquote>"
+        )
+    else:
+        auto_status = "🔴 <b>OFF</b> (<i>Jadwal hanya bisa diset saat ON</i>)"
+        extra_note = f"• <b>Backup Terakhir:</b> <code>{last_str}</code>"
+
+    body = (
+        f"{node_label_line(local_n)}\n\n"
+        f"• <b>Auto-Backup Terjadwal:</b> {auto_status}\n"
+        f"{extra_note}\n\n"
+        f"<b>Isi File Backup Terenkripsi (.vgbackup):</b>\n"
+        f"• <code>.env</code>, <code>.vault.key</code>, <code>vps_nodes.enc</code>\n"
+        f"• Whitelist proses/port/IP & <code>authorized_keys</code>\n"
+        f"• Baseline Audit/Port & aturan Firewall UFW"
+    )
+    text = format_card(
+        "💾 BACKUP TERENKRIPSI BOT",
+        "Auto-Backup Fleksibel (Jam/Hari) & Restore Cepat",
+        body,
+    )
+    return text, build_backup_keyboard(AUTO_BACKUP_ENABLED, AUTO_BACKUP_INTERVAL_SEC)
+
+
+def get_update_view() -> tuple[str, types.InlineKeyboardMarkup]:
+    auto_str = f"🟢 ON (Cek commit baru tiap {AUTO_UPDATE_INTERVAL_HOURS} jam)" if AUTO_UPDATE_BOT else "🔴 OFF (Update manual saja)"
+    body = (
+        f"• <b>Versi Saat Ini:</b> <code>{BOT_VERSION}</code>\n"
+        f"• <b>Sumber Repo:</b> <code>{esc(REPO_URL)}</code>\n"
+        f"• <b>Branch:</b> <code>{esc(REPO_BRANCH)}</code>\n"
+        f"• <b>Auto-Update Bot:</b> {auto_str}\n\n"
+        f"<blockquote>💡 Jika <b>Auto-Update Bot ON</b>, bot hanya melakukan update & restart otomatis apabila terdeteksi commit baru di GitHub—token, password, vault VPS, dan whitelist Anda tetap aman.</blockquote>"
+    )
+    text = format_card(
+        "⬆️ UPDATE VPS GUARD BOT",
+        "Manual & Auto-Update dari GitHub Repository",
+        body,
+        "Atau jalankan di terminal VPS: vps-guard-update",
+    )
+    return text, build_update_keyboard(AUTO_UPDATE_BOT)
 
 
 def trigger_self_update(chat_id: int):
@@ -1317,6 +1836,61 @@ def cmd_menu(message):
     bot.reply_to(message, text, reply_markup=kb)
 
 
+@bot.message_handler(commands=["keys", "authkeys"])
+def cmd_keys(message):
+    if not is_admin_msg(message):
+        return
+    reset_wizards(lock_terminal=True)
+    text, kb = get_auth_keys_view(manager.get_active_node())
+    bot.reply_to(message, text, reply_markup=kb)
+
+
+@bot.message_handler(commands=["guard"])
+def cmd_guard(message):
+    if not is_admin_msg(message):
+        return
+    reset_wizards(lock_terminal=True)
+    node = manager.get_active_node()
+    wl_procs, _, _ = get_whitelist_sets()
+    acts = manager.run_security_guard(node, wl_procs)
+    ak_res = manager.check_and_heal_auth_keys(node, auto_heal=AUTO_HEAL_AUTH_KEYS)
+    if ak_res["status"] == "healed":
+        acts.append(f"Auto-Heal authorized_keys (hapus {len(ak_res['foreign'])} key asing, pulihkan {len(ak_res['missing'])} key)")
+    body = (
+        f"{node_label_line(node)}\n\n"
+        + ("\n".join(f"• ✅ {esc(a)}" for a in acts) if acts else "✅ <b>Bersih!</b> Tidak ditemukan backdoor, miner, siluman, cron jahat, maupun SSH key asing.")
+    )
+    card = format_card(f"🧹 [{esc(node['name'])}] SECURITY-GUARD SCAN", "Pemindaian & Pembersihan Instan", body)
+    bot.reply_to(message, card, reply_markup=build_back_refresh_keyboard("m:sec"))
+
+
+@bot.message_handler(commands=["security", "sec"])
+def cmd_security(message):
+    if not is_admin_msg(message):
+        return
+    reset_wizards(lock_terminal=True)
+    text, kb = get_security_hub_view(manager.get_active_node())
+    bot.reply_to(message, text, reply_markup=kb)
+
+
+@bot.message_handler(commands=["panic"])
+def cmd_panic(message):
+    if not is_admin_msg(message):
+        return
+    reset_wizards(lock_terminal=True)
+    text, kb = get_panic_view(manager.get_active_node())
+    bot.reply_to(message, text, reply_markup=kb)
+
+
+@bot.message_handler(commands=["backup"])
+def cmd_backup(message):
+    if not is_admin_msg(message):
+        return
+    reset_wizards(lock_terminal=True)
+    text, kb = get_backup_view()
+    bot.reply_to(message, text, reply_markup=kb)
+
+
 @bot.message_handler(commands=["tat"])
 def cmd_tat(message):
     if not is_admin_msg(message):
@@ -1515,7 +2089,7 @@ def cmd_reboot(message):
 # =============================================================================
 @bot.callback_query_handler(func=lambda call: True)
 def handle_callbacks(call):
-    global AUTO_BLOCK_TAT
+    global AUTO_BLOCK_TAT, AUTO_HEAL_WATCHDOG, AUTO_HARDEN_SSH_KEYONLY, AUTO_HEAL_AUTH_KEYS, AUTO_KILL_MINER, AUTO_KILL_HIGH_CPU, AUTO_UPDATE_BOT, AUTO_BACKUP_ENABLED, AUTO_BACKUP_INTERVAL_SEC, AUTO_BACKUP_LABEL
     if not is_admin_call(call):
         safe_answer_callback(call.id, "⛔ Akses ditolak.", show_alert=True)
         return
@@ -1525,7 +2099,7 @@ def handle_callbacks(call):
     safe_answer_callback(call.id)
 
     if data.startswith("m:") and data != "m:term":
-        reset_wizards(lock_terminal=True)
+        reset_wizards(lock_terminal=True, keep_backup_pending=(data == "m:backup"))
 
     active = manager.get_active_node()
 
@@ -1631,6 +2205,253 @@ def handle_callbacks(call):
         update_env_key("AUTO_BLOCK_TAT", "true" if AUTO_BLOCK_TAT else "false")
         text, kb = get_tat_view(active)
         render_screen(ADMIN_CHAT_ID, text, kb, msg_id)
+    # --- Security Hub, Watchdog, Stealth Scan, Ports, Patch, Panic Mode, Backup ---
+    elif data == "m:sec":
+        text, kb = get_security_hub_view(active)
+        render_screen(ADMIN_CHAT_ID, text, kb, msg_id)
+    elif data == "m:panic":
+        text, kb = get_panic_view(active)
+        render_screen(ADMIN_CHAT_ID, text, kb, msg_id)
+    elif data == "m:backup":
+        text, kb = get_backup_view()
+        render_screen(ADMIN_CHAT_ID, text, kb, msg_id)
+    elif data == "bk:run":
+        ok, res = send_encrypted_backup_now(is_auto=False)
+        if not ok:
+            safe_send(f"❌ Gagal membuat backup: <code>{esc(res)}</code>")
+    elif data == "bk:toggle":
+        with state_lock:
+            backup_wizard["awaiting_interval"] = False
+        if AUTO_BACKUP_ENABLED:
+            # Matikan Auto-Backup & reset jadwal agar selalu wajib set saat ON kembali
+            AUTO_BACKUP_ENABLED = False
+            AUTO_BACKUP_INTERVAL_SEC = 0
+            AUTO_BACKUP_LABEL = ""
+            update_env_key("AUTO_BACKUP_ENABLED", "false")
+            update_env_key("AUTO_BACKUP_INTERVAL_SEC", "0")
+            update_env_key("AUTO_BACKUP_LABEL", "")
+        else:
+            # Aktifkan sementara (menunggu user pilih jadwal; jika tidak diset -> tetap dianggap OFF!)
+            AUTO_BACKUP_ENABLED = True
+        text, kb = get_backup_view()
+        render_screen(ADMIN_CHAT_ID, text, kb, msg_id)
+    elif data.startswith("bk:set:"):
+        if not AUTO_BACKUP_ENABLED:
+            safe_send("⚠️ Aktifkan <b>Auto-Backup (ON)</b> terlebih dahulu untuk mengatur jadwal.")
+            return
+        preset = data.split(":", 2)[2]
+        ok, sec, label = parse_backup_interval(preset)
+        if not ok:
+            safe_send(f"❌ {label}")
+            return
+        AUTO_BACKUP_INTERVAL_SEC = sec
+        AUTO_BACKUP_LABEL = label
+        update_env_key("AUTO_BACKUP_ENABLED", "true")
+        update_env_key("AUTO_BACKUP_INTERVAL_SEC", str(sec))
+        update_env_key("AUTO_BACKUP_LABEL", label)
+        if get_last_auto_backup_ts() <= 0:
+            set_last_auto_backup_ts(time.time())
+        text, kb = get_backup_view()
+        render_screen(ADMIN_CHAT_ID, text, kb, msg_id)
+    elif data == "bk:custom":
+        if not AUTO_BACKUP_ENABLED:
+            safe_send("⚠️ Aktifkan <b>Auto-Backup (ON)</b> terlebih dahulu untuk mengatur jadwal.")
+            return
+        reset_wizards(lock_terminal=True, keep_backup_pending=True)
+        with state_lock:
+            backup_wizard["awaiting_interval"] = True
+        kb = types.InlineKeyboardMarkup()
+        kb.add(types.InlineKeyboardButton("❌ Batal", callback_data="m:backup"))
+        card = format_card(
+            "⌨️ ATUR JADWAL AUTO-BACKUP CUSTOM",
+            "Bebas pilih setiap berapa jam maupun hari",
+            "Ketik interval backup yang Anda inginkan di chat ini:\n"
+            "• <b>Per Jam:</b> <code>4 jam</code>, <code>6j</code>, <code>12 jam</code>, <code>18j</code>\n"
+            "• <b>Per Hari:</b> <code>1 hari</code>, <code>2d</code>, <code>5 hari</code>, <code>14 hari</code>\n\n"
+            "<blockquote>ℹ️ Minimal 1 jam, maksimal 365 hari. Jika dibatalkan tanpa jadwal, Auto-Backup otomatis kembali OFF.</blockquote>",
+        )
+        render_screen(ADMIN_CHAT_ID, card, kb, msg_id)
+    elif data == "upd:toggle":
+        AUTO_UPDATE_BOT = not AUTO_UPDATE_BOT
+        update_env_key("AUTO_UPDATE_BOT", "true" if AUTO_UPDATE_BOT else "false")
+        text, kb = get_update_view()
+        render_screen(ADMIN_CHAT_ID, text, kb, msg_id)
+    elif data == "sec:akmtoggle":
+        AUTO_KILL_MINER = not AUTO_KILL_MINER
+        update_env_key("AUTO_KILL_MINER", "true" if AUTO_KILL_MINER else "false")
+        text, kb = get_security_hub_view(active)
+        render_screen(ADMIN_CHAT_ID, text, kb, msg_id)
+    elif data == "sec:akctoggle":
+        AUTO_KILL_HIGH_CPU = not AUTO_KILL_HIGH_CPU
+        update_env_key("AUTO_KILL_HIGH_CPU", "true" if AUTO_KILL_HIGH_CPU else "false")
+        text, kb = get_security_hub_view(active)
+        render_screen(ADMIN_CHAT_ID, text, kb, msg_id)
+    elif data == "sec:sshtoggle":
+        AUTO_HARDEN_SSH_KEYONLY = not AUTO_HARDEN_SSH_KEYONLY
+        update_env_key("AUTO_HARDEN_SSH_KEYONLY", "true" if AUTO_HARDEN_SSH_KEYONLY else "false")
+        text, kb = get_watchdog_view(active)
+        render_screen(ADMIN_CHAT_ID, text, kb, msg_id)
+    elif data == "sec:aktoggle":
+        AUTO_HEAL_AUTH_KEYS = not AUTO_HEAL_AUTH_KEYS
+        update_env_key("AUTO_HEAL_AUTH_KEYS", "true" if AUTO_HEAL_AUTH_KEYS else "false")
+        text, kb = get_auth_keys_view(active)
+        render_screen(ADMIN_CHAT_ID, text, kb, msg_id)
+    elif data.startswith("sec:ak:"):
+        nid = data.split(":", 2)[2]
+        node = manager.get_node(nid) or active
+        text, kb = get_auth_keys_view(node)
+        render_screen(ADMIN_CHAT_ID, text, kb, msg_id)
+    elif data.startswith("sec:aksync:"):
+        nid = data.split(":", 2)[2]
+        node = manager.get_node(nid) or active
+        ok, keys = manager.sync_auth_keys_whitelist(node)
+        if ok:
+            safe_send(f"✅ Berhasil menyimpan <b>{len(keys)}</b> SSH key terpercaya di <b>{esc(node['name'])}</b>.")
+        else:
+            safe_send(f"⚠️ Tidak ditemukan SSH public key valid di <code>/root/.ssh/authorized_keys</code> pada <b>{esc(node['name'])}</b>.")
+        text, kb = get_auth_keys_view(node)
+        render_screen(ADMIN_CHAT_ID, text, kb, msg_id)
+    elif data.startswith("sec:akheal:"):
+        nid = data.split(":", 2)[2]
+        node = manager.get_node(nid) or active
+        res = manager.check_and_heal_auth_keys(node, auto_heal=True)
+        if res["status"] == "healed":
+            safe_send(
+                f"🔑 <b>[{esc(node['name'])}] Auto-Heal authorized_keys selesai!</b>\n"
+                f"• Key asing dihapus: <code>{len(res['foreign'])}</code>\n"
+                f"• Key sah dipulihkan: <code>{len(res['missing'])}</code>"
+            )
+        else:
+            safe_send(f"✅ <b>[{esc(node['name'])}]</b> <code>authorized_keys</code> sudah bersih & sesuai whitelist.")
+        text, kb = get_auth_keys_view(node)
+        render_screen(ADMIN_CHAT_ID, text, kb, msg_id)
+    elif data.startswith("sec:guard:"):
+        nid = data.split(":", 2)[2]
+        node = manager.get_node(nid) or active
+        wl_procs, _, _ = get_whitelist_sets()
+        acts = manager.run_security_guard(node, wl_procs)
+        ak_res = manager.check_and_heal_auth_keys(node, auto_heal=AUTO_HEAL_AUTH_KEYS)
+        if ak_res["status"] == "healed":
+            acts.append(f"Auto-Heal authorized_keys (hapus {len(ak_res['foreign'])} key asing)")
+        body = (
+            f"{node_label_line(node)}\n\n"
+            + ("\n".join(f"• ✅ {esc(a)}" for a in acts) if acts else "✅ <b>Bersih!</b> Tidak ditemukan backdoor, miner, proses siluman, cron jahat, maupun SSH key asing.")
+        )
+        card = format_card(f"🧹 [{esc(node['name'])}] SECURITY-GUARD SCAN", "Pemindaian & Pembersihan Instan", body)
+        render_screen(ADMIN_CHAT_ID, card, build_back_refresh_keyboard("m:sec"), msg_id)
+    elif data.startswith("sec:uadisable:"):
+        nid = data.split(":", 2)[2]
+        node = manager.get_node(nid) or active
+        ok, msg = manager.disable_auto_patch(node)
+        safe_send(msg if ok else f"❌ {msg}")
+        text, kb = get_patch_view(node)
+        render_screen(ADMIN_CHAT_ID, text, kb, msg_id)
+    elif data.startswith("tat:ci:"):
+        nid = data.split(":", 2)[2]
+        node = manager.get_node(nid) or active
+        ok, msg = manager.mask_cloud_init(node)
+        safe_send(f"{'✅' if ok else '❌'} {msg}")
+        text, kb = get_tat_view(node)
+        render_screen(ADMIN_CHAT_ID, text, kb, msg_id)
+    elif data == "sec:wdtoggle":
+        AUTO_HEAL_WATCHDOG = not AUTO_HEAL_WATCHDOG
+        update_env_key("AUTO_HEAL_WATCHDOG", "true" if AUTO_HEAL_WATCHDOG else "false")
+        text, kb = get_security_hub_view(active)
+        render_screen(ADMIN_CHAT_ID, text, kb, msg_id)
+    elif data.startswith("sec:stealth:"):
+        nid = data.split(":", 2)[2]
+        node = manager.get_node(nid) or active
+        text, kb = get_stealth_view(node)
+        render_screen(ADMIN_CHAT_ID, text, kb, msg_id)
+    elif data.startswith("sec:ports:"):
+        nid = data.split(":", 2)[2]
+        node = manager.get_node(nid) or active
+        text, kb = get_ports_view(node)
+        render_screen(ADMIN_CHAT_ID, text, kb, msg_id)
+    elif data.startswith("sec:portsrst:"):
+        nid = data.split(":", 2)[2]
+        node = manager.get_node(nid) or active
+        try:
+            manager.reset_ports_baseline(node)
+            safe_send(f"✅ Baseline Port LISTEN untuk <b>{esc(node['name'])}</b> telah diperbarui.")
+            text, kb = get_ports_view(node)
+            render_screen(ADMIN_CHAT_ID, text, kb, msg_id)
+        except Exception as e:
+            safe_send(f"❌ Gagal reset baseline port: <code>{esc(e)}</code>")
+    elif data.startswith("sec:wd:"):
+        nid = data.split(":", 2)[2]
+        node = manager.get_node(nid) or active
+        text, kb = get_watchdog_view(node)
+        render_screen(ADMIN_CHAT_ID, text, kb, msg_id)
+    elif data.startswith("sec:wdheal:"):
+        nid = data.split(":", 2)[2]
+        node = manager.get_node(nid) or active
+        _, acts = manager.heal_watchdog(node, fix_ufw=True, fix_f2b=True, fix_ssh_pw=False)
+        safe_send(f"🛠️ <b>[{esc(node['name'])}] Hasil Watchdog Heal:</b>\n" + "\n".join(acts))
+        text, kb = get_watchdog_view(node)
+        render_screen(ADMIN_CHAT_ID, text, kb, msg_id)
+    elif data.startswith("sec:wdssh:"):
+        nid = data.split(":", 2)[2]
+        node = manager.get_node(nid) or active
+        _, acts = manager.heal_watchdog(node, fix_ufw=False, fix_f2b=False, fix_ssh_pw=True)
+        safe_send(f"🔒 <b>[{esc(node['name'])}] SSH Hardening:</b>\n" + "\n".join(acts))
+        text, kb = get_watchdog_view(node)
+        render_screen(ADMIN_CHAT_ID, text, kb, msg_id)
+    elif data.startswith("sec:patch:"):
+        nid = data.split(":", 2)[2]
+        node = manager.get_node(nid) or active
+        text, kb = get_patch_view(node)
+        render_screen(ADMIN_CHAT_ID, text, kb, msg_id)
+    elif data.startswith("sec:uaenable:"):
+        nid = data.split(":", 2)[2]
+        node = manager.get_node(nid) or active
+        pmsg = safe_send(f"⏳ Mengaktifkan <code>unattended-upgrades</code> di <b>{esc(node['name'])}</b>...")
+        ok, msg = manager.enable_auto_patch(node)
+        render_screen(ADMIN_CHAT_ID, f"{'✅' if ok else '❌'} {msg}", build_back_refresh_keyboard(f"sec:patch:{node['id']}"), pmsg.message_id if pmsg else None)
+    elif data.startswith("sec:patchrun:"):
+        nid = data.split(":", 2)[2]
+        node = manager.get_node(nid) or active
+        pmsg = safe_send(f"⏳ <b>Menjalankan Security Update OS di {esc(node['name'])}...</b>\n<i>Proses apt upgrade dapat memakan waktu 30–180 detik.</i>")
+        ok, msg = manager.run_security_patch(node)
+        render_screen(ADMIN_CHAT_ID, f"{'✅' if ok else '⚠️'} {msg}", build_back_refresh_keyboard(f"sec:patch:{node['id']}"), pmsg.message_id if pmsg else None)
+    elif data.startswith("pn:ask:"):
+        nid = data.split(":", 2)[2]
+        node = manager.get_node(nid) or active
+        kb = types.InlineKeyboardMarkup(row_width=2)
+        kb.add(
+            types.InlineKeyboardButton("🚨 YA, LOCKDOWN SEKARANG", callback_data=f"pn:on:{node['id']}"),
+            types.InlineKeyboardButton("❌ Batal", callback_data="m:panic"),
+        )
+        card = format_card(
+            f"🚨 KONFIRMASI PANIC MODE — {esc(node['name'])}",
+            f"VPS: {esc(node['name'])} ({esc(node['host'])})",
+            "Tindakan ini akan langsung <b>me-kick semua sesi SSH</b>, mengunci terminal bot, dan <b>menutup port SSH dari publik</b> (hanya IP Whitelist yang diizinkan).\n\nYakin aktifkan sekarang?",
+        )
+        render_screen(ADMIN_CHAT_ID, card, kb, msg_id)
+    elif data.startswith("pn:on:"):
+        nid = data.split(":", 2)[2]
+        node = manager.get_node(nid) or active
+        lock_terminal_session()
+        _, _, wl_ips = get_whitelist_sets()
+        bot_ip = manager.get_node("local")["host"]
+        ok, msg = manager.activate_panic_mode(node, wl_ips, bot_ip)
+        safe_send(msg if ok else f"❌ {msg}")
+        text, kb = get_panic_view(node)
+        render_screen(ADMIN_CHAT_ID, text, kb, msg_id)
+    elif data.startswith("pn:off:"):
+        nid = data.split(":", 2)[2]
+        node = manager.get_node(nid) or active
+        ok, msg = manager.deactivate_panic_mode(node)
+        safe_send(msg if ok else f"❌ {msg}")
+        text, kb = get_panic_view(node)
+        render_screen(ADMIN_CHAT_ID, text, kb, msg_id)
+    elif data.startswith("tat:killall:"):
+        nid = data.split(":", 2)[2]
+        node = manager.get_node(nid) or active
+        ok, msg = manager.kill_and_mask_all_cloud_agents(node)
+        safe_send(f"{'✅' if ok else '❌'} {msg}")
+        text, kb = get_tat_view(node)
+        render_screen(ADMIN_CHAT_ID, text, kb, msg_id)
     elif data.startswith("tat:kill:"):
         parts = data.split(":", 2)
         if len(parts) != 3:
@@ -1724,6 +2545,27 @@ def handle_callbacks(call):
         )
         card = format_card("🛠️ KELOLA VPS REMOTE", "Encrypted SSH Vault", body)
         render_screen(ADMIN_CHAT_ID, card, build_vps_manage_keyboard(nodes), msg_id)
+    elif data.startswith("v:ren:"):
+        parts = data.split(":", 2)
+        if len(parts) != 3:
+            return
+        nid = parts[2]
+        node = manager.get_node(nid)
+        if not node:
+            return
+        reset_wizards(lock_terminal=True)
+        with state_lock:
+            rename_vps_wizard["node_id"] = nid
+        kb = types.InlineKeyboardMarkup()
+        kb.add(types.InlineKeyboardButton("❌ Batal", callback_data="v:manage"))
+        card = format_card(
+            "✏️ UBAH NAMA LABEL VPS",
+            f"Saat ini: {esc(node['name'])} ({esc(node['host'])})",
+            "Kirim <b>Nama Baru</b> untuk VPS ini (maksimal 24 karakter).\n"
+            "<i>Contoh:</i> <code>VPS-Tencent-Utama</code> atau <code>SD-DO-SG</code>\n\n"
+            "<blockquote>💡 Nama ini akan otomatis tampil di judul setiap notifikasi bot agar Anda langsung tahu alert berasal dari VPS mana.</blockquote>",
+        )
+        render_screen(ADMIN_CHAT_ID, card, kb, msg_id)
     elif data.startswith("v:sel:"):
         parts = data.split(":", 2)
         if len(parts) != 3:
@@ -1977,11 +2819,57 @@ def handle_text_messages(message):
     with state_lock:
         wiz_step = add_vps_wizard["step"]
         wl_kind = wl_wizard["kind"]
+        ren_nid = rename_vps_wizard["node_id"]
+        bk_await = backup_wizard["awaiting_interval"]
         awaiting_pw = term_state["awaiting_pw"]
         mode_active = term_state["mode_active"]
 
     # Abaikan teks diawali "/" kecuali sedang di Mode Terminal aktif (mis. /opt/script.sh) atau input password
     if text.startswith("/") and not (mode_active or awaiting_pw or wiz_step in ("password", "key", "passphrase")):
+        return
+
+    if bk_await:
+        global AUTO_BACKUP_ENABLED, AUTO_BACKUP_INTERVAL_SEC, AUTO_BACKUP_LABEL
+        with state_lock:
+            backup_wizard["awaiting_interval"] = False
+        if not AUTO_BACKUP_ENABLED:
+            safe_send("⚠️ Auto-Backup sedang OFF. Aktifkan dulu di menu <b>💾 Backup Bot</b>.")
+            return
+        ok, sec, label = parse_backup_interval(text)
+        if not ok:
+            with state_lock:
+                backup_wizard["awaiting_interval"] = True
+            kb = types.InlineKeyboardMarkup()
+            kb.add(types.InlineKeyboardButton("❌ Batal", callback_data="m:backup"))
+            safe_send(f"❌ {label}", reply_markup=kb)
+            return
+        AUTO_BACKUP_INTERVAL_SEC = sec
+        AUTO_BACKUP_LABEL = label
+        update_env_key("AUTO_BACKUP_ENABLED", "true")
+        update_env_key("AUTO_BACKUP_INTERVAL_SEC", str(sec))
+        update_env_key("AUTO_BACKUP_LABEL", label)
+        if get_last_auto_backup_ts() <= 0:
+            set_last_auto_backup_ts(time.time())
+        safe_send(f"✅ Jadwal <b>Auto-Backup</b> diatur setiap <b>{esc(label)}</b>.")
+        b_txt, b_kb = get_backup_view()
+        safe_send(b_txt, reply_markup=b_kb)
+        return
+
+    if ren_nid:
+        with state_lock:
+            rename_vps_wizard["node_id"] = None
+        ok, res = manager.rename_node(ren_nid, text)
+        if ok:
+            if ren_nid == "local":
+                update_env_key("LOCAL_VPS_NAME", res)
+                extra = "\n<i>Nama VPS lokal juga disimpan ke .env sehingga notifikasi Login SSH lokal otomatis memakai nama baru ini.</i>"
+            else:
+                extra = "\n<i>Jika VPS ini memakai SSH Login Alert, klik tombol <b>🔔 Pasang SSH Alert</b> di detail VPS agar label login SSH ikut diperbarui.</i>"
+            safe_send(f"✅ Nama server berhasil diubah menjadi <b>{esc(res)}</b>.{extra}")
+        else:
+            safe_send(f"❌ {esc(res)}")
+        dash_txt, dash_kb = get_dashboard_view()
+        safe_send(dash_txt, reply_markup=dash_kb)
         return
 
     if wl_kind:
@@ -2159,7 +3047,48 @@ def inspect_node_security(node: dict, cpu_streaks: dict, last_audit_map: dict):
 
     st = manager.get_status(node)
     if not st.get("online"):
+        if node["type"] == "remote":
+            with state_lock:
+                hs = node_health_state.setdefault(nid, {"fails": 0, "down": False, "down_since": 0.0})
+                hs["fails"] += 1
+                trigger_down = (hs["fails"] >= 2) and (not hs["down"])
+                if trigger_down:
+                    hs["down"] = True
+                    hs["down_since"] = now
+            if trigger_down:
+                card = format_card(
+                    f"🔴 [{esc(node['name'])}] VPS OFFLINE / TIDAK MERESPONS",
+                    f"VPS: {esc(node['name'])} ({esc(node['host'])}:{node['port']})",
+                    f"{node_label_line(node)}\n"
+                    f"• <b>Status:</b> Gagal terhubung 2x berturut-turut\n"
+                    f"• <b>Error:</b> <code>{esc(st.get('error', 'unreachable')[:200])}</code>\n\n"
+                    f"<blockquote>⚠️ Segera periksa apakah VPS mati, terkena DDoS, atau akses SSH diubah!</blockquote>",
+                    datetime.now().strftime("⏱️ %d %b %Y • %H:%M:%S"),
+                )
+                safe_send(card)
         return
+
+    # Heartbeat Recovery Alert jika sebelumnya DOWN
+    if node["type"] == "remote":
+        recovered_dur = None
+        with state_lock:
+            hs = node_health_state.setdefault(nid, {"fails": 0, "down": False, "down_since": 0.0})
+            if hs["down"]:
+                recovered_dur = max(1, int(now - hs["down_since"]))
+            hs["fails"] = 0
+            hs["down"] = False
+            hs["down_since"] = 0.0
+        if recovered_dur is not None:
+            mins, secs = divmod(recovered_dur, 60)
+            card = format_card(
+                f"🟢 [{esc(node['name'])}] VPS KEMBALI ONLINE",
+                f"VPS: {esc(node['name'])} ({esc(node['host'])}) • Recovery",
+                f"{node_label_line(node)}\n"
+                f"• <b>Durasi Offline:</b> <code>{mins}m {secs}d</code>\n"
+                f"• <b>CPU:</b> <code>{st['cpu']:.1f}%</code> | <b>RAM:</b> <code>{st['ram_pct']:.1f}%</code>",
+                datetime.now().strftime("⏱️ %d %b %Y • %H:%M:%S"),
+            )
+            safe_send(card)
 
     cpu = st["cpu"]
     if cpu >= CPU_THRESHOLD:
@@ -2170,6 +3099,71 @@ def inspect_node_security(node: dict, cpu_streaks: dict, last_audit_map: dict):
     wl_procs, wl_ports, wl_ips = get_whitelist_sets()
 
     needed_streak = 3 if node["type"] == "local" else 2
+
+    # Cek Auto-Kill Miner & Proses High-CPU >= 95% (jika CPU sistem tinggi atau >= threshold)
+    if (AUTO_KILL_MINER or AUTO_KILL_HIGH_CPU) and cpu >= min(CPU_THRESHOLD, AUTO_KILL_CPU_THRESHOLD):
+        try:
+            top_p = manager.get_top_processes(node, limit=5)
+            active_keys = set()
+            for p in top_p:
+                pid = p["pid"]
+                pname = p["name"]
+                pcpu = p["cpu"]
+                if pid <= 1:
+                    continue
+                # 1. Auto-Kill Known Miner langsung!
+                if AUTO_KILL_MINER and is_known_miner_proc(pname):
+                    ok_k, msg_k = manager.kill_pid(node, pid)
+                    ak_key = f"miner:{nid}:{pid}"
+                    if ok_k and (now - last_autokill_alert.get(ak_key, 0) > 60):
+                        card = format_card(
+                            f"⛏️ [{esc(node['name'])}] AUTO-KILL CRYPTO MINER",
+                            f"VPS: {esc(node['name'])} ({esc(node['host'])}) • Miner Dimatikan Otomatis",
+                            f"{node_label_line(node)}\n"
+                            f"• <b>Proses:</b> <code>{esc(pname)}</code> (PID <code>{pid}</code>)\n"
+                            f"• <b>CPU:</b> <code>{pcpu:.1f}%</code>\n"
+                            f"• <b>Status:</b> ✅ {msg_k}",
+                        )
+                        safe_send(card)
+                        last_autokill_alert[ak_key] = now
+                    continue
+
+                # 2. Auto-Kill Proses Umum High-CPU >= 95% (non-whitelist, non-sistem inti, bertahan >= needed_streak)
+                if (
+                    AUTO_KILL_HIGH_CPU
+                    and pcpu >= AUTO_KILL_CPU_THRESHOLD
+                    and not proc_matches_whitelist(pname, wl_procs)
+                    and not is_protected_system_proc(pname)
+                ):
+                    pkey = (nid, pid)
+                    active_keys.add(pkey)
+                    high_cpu_proc_streaks[pkey] = high_cpu_proc_streaks.get(pkey, 0) + 1
+                    if high_cpu_proc_streaks[pkey] >= needed_streak:
+                        ok_k, msg_k = manager.kill_pid(node, pid)
+                        high_cpu_proc_streaks.pop(pkey, None)
+                        ak_key = f"cpu:{nid}:{pname}"
+                        if ok_k and (now - last_autokill_alert.get(ak_key, 0) > 60):
+                            kb = types.InlineKeyboardMarkup()
+                            clean_p = re.sub(r"[^A-Za-z0-9._\-+]", "", pname)[:24]
+                            if clean_p:
+                                kb.add(types.InlineKeyboardButton(f"✅ Whitelist {clean_p[:14]}", callback_data=f"wl:ap:{clean_p}"))
+                            card = format_card(
+                                f"⚡ [{esc(node['name'])}] AUTO-KILL HIGH-CPU (≥ {int(AUTO_KILL_CPU_THRESHOLD)}%)",
+                                f"VPS: {esc(node['name'])} ({esc(node['host'])}) • Proses Berat Dimatikan",
+                                f"{node_label_line(node)}\n"
+                                f"• <b>Proses:</b> <code>{esc(pname)}</code> (PID <code>{pid}</code>)\n"
+                                f"• <b>CPU Proses:</b> <b>{pcpu:.1f}%</b>\n"
+                                f"• <b>Tindakan:</b> ✅ {msg_k}\n\n"
+                                f"<blockquote>💡 Jika ini adalah proses sah milik Anda, klik <b>✅ Whitelist</b> agar tidak di-kill lagi.</blockquote>",
+                            )
+                            safe_send(card, reply_markup=kb)
+                            last_autokill_alert[ak_key] = now
+            # Bersihkan streak PID yang sudah turun CPU-nya
+            for stale_k in [k for k in list(high_cpu_proc_streaks) if k[0] == nid and k not in active_keys]:
+                high_cpu_proc_streaks.pop(stale_k, None)
+        except Exception as e:
+            logger.debug(f"Auto-kill check skip ({node['name']}): {e}")
+
     if cpu_streaks[nid] >= needed_streak and (now - last_cpu_alert.get(nid, 0) > ALERT_COOLDOWN):
         procs = manager.get_top_processes(node, limit=3)
         suspicious_heavy = [
@@ -2199,10 +3193,11 @@ def inspect_node_security(node: dict, cpu_streaks: dict, last_audit_map: dict):
                             )
                         )
                     kb.add(*row_btns)
+            cpu_body = f"{node_label_line(node)}\n\n" + (detail or "Tidak dapat mengambil daftar proses.")
             card = format_card(
-                f"⚠️ CPU TINGGI ({cpu:.1f}%) — {esc(node['name'])}",
-                "Indikasi Crypto Miner / Beban Berlebih",
-                detail or "Tidak dapat mengambil daftar proses.",
+                f"⚠️ [{esc(node['name'])}] CPU TINGGI ({cpu:.1f}%)",
+                f"VPS: {esc(node['name'])} ({esc(node['host'])}) • Indikasi Miner / Beban Tinggi",
+                cpu_body,
             )
             safe_send(card, reply_markup=kb)
             last_cpu_alert[nid] = now
@@ -2213,6 +3208,8 @@ def inspect_node_security(node: dict, cpu_streaks: dict, last_audit_map: dict):
             node, MINING_PORTS, CONN_THRESHOLD, wl_procs, wl_ports, wl_ips
         )
         for hit in mining_hits:
+            if AUTO_KILL_MINER and hit["pid"] > 1 and is_known_miner_proc(hit["name"]):
+                manager.kill_pid(node, hit["pid"])
             akey = f"{nid}:{hit['ip']}:{hit['port']}"
             if now - last_miner_port_alert.get(akey, 0) > ALERT_COOLDOWN:
                 kb = types.InlineKeyboardMarkup(row_width=2)
@@ -2231,8 +3228,9 @@ def inspect_node_security(node: dict, cpu_streaks: dict, last_audit_map: dict):
                     kb.add(*row2)
 
                 card = format_card(
-                    f"⛏️ KONEKSI POOL MINING — {esc(node['name'])}",
-                    hit.get("reason", "Outbound ke port mining terdeteksi!"),
+                    f"⛏️ [{esc(node['name'])}] KONEKSI POOL MINING",
+                    f"VPS: {esc(node['name'])} ({esc(node['host'])}) • {hit.get('reason', 'Outbound ke port mining!')}",
+                    f"{node_label_line(node)}\n"
                     f"• <b>Tujuan:</b> <code>{esc(hit['ip'])}:{hit['port']}</code>\n"
                     f"• <b>Proses:</b> <code>{esc(hit['name'])}</code> (PID <code>{hit['pid']}</code>)\n\n"
                     f"<blockquote>💡 Jika ini adalah layanan Anda sendiri, klik <b>✅ Abaikan</b> di bawah agar tidak muncul lagi.</blockquote>",
@@ -2263,8 +3261,10 @@ def inspect_node_security(node: dict, cpu_streaks: dict, last_audit_map: dict):
                         types.InlineKeyboardButton("✅ Whitelist IP", callback_data=f"wl:ai:{ip}"),
                     )
                 card = format_card(
-                    f"🚨 INDIKASI FLOOD / DDOS — {esc(node['name'])}",
-                    f"IP {esc(ip)} membuka {cnt} koneksi bersamaan",
+                    f"🚨 [{esc(node['name'])}] INDIKASI FLOOD / DDOS",
+                    f"VPS: {esc(node['name'])} ({esc(node['host'])}) • {cnt} koneksi dari {esc(ip)}",
+                    f"{node_label_line(node)}\n"
+                    f"• <b>IP Penyerang:</b> <code>{esc(ip)}</code> (<b>{cnt}</b> koneksi)\n"
                     f"• <b>Pemilik / Fungsi:</b> {esc(item['owner'])}\n{action_text}",
                 )
                 safe_send(card, reply_markup=kb)
@@ -2313,14 +3313,159 @@ def inspect_node_security(node: dict, cpu_streaks: dict, last_audit_map: dict):
                 kb = types.InlineKeyboardMarkup()
                 kb.add(types.InlineKeyboardButton("✅ Tandai Aman (Reset Baseline)", callback_data=f"ar:{nid}"))
                 card = format_card(
-                    f"🛡️ PERUBAHAN FILE SISTEM — {esc(node['name'])}",
-                    "File sensitif baru saja dimodifikasi!",
-                    f"{details}\n\n<blockquote>Periksa segera apakah perubahan ini dilakukan oleh Anda.</blockquote>",
+                    f"🛡️ [{esc(node['name'])}] PERUBAHAN FILE SISTEM",
+                    f"VPS: {esc(node['name'])} ({esc(node['host'])}) • File sensitif dimodifikasi!",
+                    f"{node_label_line(node)}\n\n{details}\n\n<blockquote>Periksa segera apakah perubahan ini dilakukan oleh Anda.</blockquote>",
                 )
                 safe_send(card, reply_markup=kb)
                 last_audit_map[nid] = now + 540
         except Exception as e:
             logger.debug(f"Skip audit check {node['name']}: {e}")
+
+    # 5. Remote Bandwidth Spike Auto-Alert
+    if node["type"] == "remote":
+        try:
+            rx_b, tx_b = manager.get_bandwidth_counters(node)
+            prev_bw = prev_remote_net.get(nid)
+            prev_remote_net[nid] = (now, rx_b, tx_b)
+            if prev_bw:
+                dt_bw = max(now - prev_bw[0], 1.0)
+                r_rx_mbps = max(0.0, ((rx_b - prev_bw[1]) * 8) / (dt_bw * 1024 * 1024))
+                r_tx_mbps = max(0.0, ((tx_b - prev_bw[2]) * 8) / (dt_bw * 1024 * 1024))
+                if (r_rx_mbps >= BW_THRESHOLD_MBPS or r_tx_mbps >= BW_THRESHOLD_MBPS) and (now - last_bw_alert.get(nid, 0) > ALERT_COOLDOWN):
+                    card = format_card(
+                        f"📈 [{esc(node['name'])}] LONJAKAN BANDWIDTH",
+                        f"VPS: {esc(node['name'])} ({esc(node['host'])}) • > {BW_THRESHOLD_MBPS} Mbps",
+                        f"{node_label_line(node)}\n"
+                        f"• <b>RX:</b> <code>{r_rx_mbps:.1f} Mbps</code>\n• <b>TX:</b> <code>{r_tx_mbps:.1f} Mbps</code>",
+                    )
+                    safe_send(card)
+                    last_bw_alert[nid] = now
+        except Exception as e:
+            logger.debug(f"Skip remote bw check {node['name']}: {e}")
+
+    # 6. Anti-Tamper Watchdog (UFW, Fail2Ban, SSH PasswordAuth), Stealth Process & New LISTEN Port (tiap 90d)
+    if now - last_audit_map.get(f"v6:{nid}", 0) >= 90:
+        last_audit_map[f"v6:{nid}"] = now
+        # 6a. Watchdog
+        try:
+            wd = manager.get_watchdog_status(node)
+            if wd.get("online") and wd["issues"] and (now - last_watchdog_alert.get(nid, 0) > ALERT_COOLDOWN):
+                heal_notes = []
+                do_fix_ufw_f2b = AUTO_HEAL_WATCHDOG and (wd["ufw"] == "inactive" or wd["f2b_active"] not in ("active", "missing"))
+                do_fix_ssh = AUTO_HARDEN_SSH_KEYONLY and wd["ssh_pw"] == "yes"
+                if do_fix_ufw_f2b or do_fix_ssh:
+                    _, heal_notes = manager.heal_watchdog(node, fix_ufw=do_fix_ufw_f2b, fix_f2b=do_fix_ufw_f2b, fix_ssh_pw=do_fix_ssh)
+                issue_str = "\n".join(f"• ⚠️ {esc(i)}" for i in wd["issues"])
+                heal_str = ("\n\n<b>Tindakan Auto-Heal:</b>\n" + "\n".join(heal_notes)) if heal_notes else ""
+                kb = types.InlineKeyboardMarkup(row_width=2)
+                kb.add(types.InlineKeyboardButton("🛠️ Pulihkan UFW/F2B", callback_data=f"sec:wdheal:{nid}"))
+                if wd["ssh_pw"] == "yes":
+                    kb.add(types.InlineKeyboardButton("🔒 Matikan Password SSH", callback_data=f"sec:wdssh:{nid}"))
+                card = format_card(
+                    f"🛡️ [{esc(node['name'])}] ANTI-TAMPER WATCHDOG",
+                    f"VPS: {esc(node['name'])} ({esc(node['host'])}) • Perubahan Keamanan Inti!",
+                    f"{node_label_line(node)}\n\n{issue_str}{heal_str}",
+                )
+                safe_send(card, reply_markup=kb)
+                last_watchdog_alert[nid] = now
+        except Exception as e:
+            logger.debug(f"Skip watchdog {node['name']}: {e}")
+
+        # 6b. Stealth Process Scanner
+        try:
+            stealth_hits = manager.scan_stealth_processes(node, wl_procs)
+            for hit in stealth_hits[:3]:
+                skey = f"{nid}:{hit['pid']}:{hit['name']}"
+                if now - last_stealth_alert.get(skey, 0) > ALERT_COOLDOWN:
+                    kb = types.InlineKeyboardMarkup(row_width=2)
+                    row = [types.InlineKeyboardButton(f"🔪 Kill PID {hit['pid']}", callback_data=f"k:{nid}:{hit['pid']}")]
+                    clean_p = re.sub(r"[^A-Za-z0-9._\-+]", "", hit["name"])[:24]
+                    if clean_p and not is_known_miner_proc(clean_p):
+                        row.append(types.InlineKeyboardButton(f"✅ Abaikan {clean_p[:11]}", callback_data=f"wl:ap:{clean_p}"))
+                    kb.add(*row)
+                    card = format_card(
+                        f"🕵️ [{esc(node['name'])}] PROSES SILUMAN TERDETEKSI",
+                        f"VPS: {esc(node['name'])} ({esc(node['host'])}) • {esc(hit['reason'])}",
+                        f"{node_label_line(node)}\n"
+                        f"• <b>Proses:</b> <code>{esc(hit['name'])}</code> (PID <code>{hit['pid']}</code>)\n"
+                        f"• <b>Path:</b> <code>{esc(hit['exe'][:120])}</code>",
+                    )
+                    safe_send(card, reply_markup=kb)
+                    last_stealth_alert[skey] = now
+        except Exception as e:
+            logger.debug(f"Skip stealth scan {node['name']}: {e}")
+
+        # 6c. New Open Port LISTEN Monitor
+        try:
+            new_ports, _ = manager.check_new_listen_ports(node, wl_procs)
+            if new_ports and (now - last_port_alert.get(nid, 0) > ALERT_COOLDOWN):
+                p_lines = [
+                    f"• <code>{p['proto'].upper()}/{p['port']}</code> — <code>{esc(p['name'])}</code> (PID <code>{p['pid']}</code>)"
+                    for p in new_ports[:6]
+                ]
+                kb = types.InlineKeyboardMarkup(row_width=2)
+                for p in new_ports[:2]:
+                    if p["pid"] > 1:
+                        kb.add(types.InlineKeyboardButton(f"🔪 Kill {p['name'][:10]} (:{p['port']})", callback_data=f"k:{nid}:{p['pid']}"))
+                kb.add(types.InlineKeyboardButton("✅ Tandai Port Aman (Reset Baseline)", callback_data=f"sec:portsrst:{nid}"))
+                card = format_card(
+                    f"🔓 [{esc(node['name'])}] PORT LISTEN BARU",
+                    f"VPS: {esc(node['name'])} ({esc(node['host'])}) • {len(new_ports)} port baru terbuka!",
+                    f"{node_label_line(node)}\n\n" + "\n".join(p_lines),
+                )
+                safe_send(card, reply_markup=kb)
+                last_port_alert[nid] = now
+        except Exception as e:
+            logger.debug(f"Skip new port check {node['name']}: {e}")
+
+    # 7. Security-Guard tiap 5 menit (hapus backdoor/miner/siluman/cron jahat + Auto-Heal authorized_keys)
+    if now - last_sec_guard_run.get(nid, 0) >= SECURITY_GUARD_INTERVAL:
+        last_sec_guard_run[nid] = now
+        try:
+            guard_actions = manager.run_security_guard(node, wl_procs)
+            if guard_actions:
+                body = f"{node_label_line(node)}\n\n<b>Tindakan Pembersihan Otomatis:</b>\n" + "\n".join(
+                    f"• ✅ {esc(a)}" for a in guard_actions
+                )
+                card = format_card(
+                    f"🧹 [{esc(node['name'])}] SECURITY-GUARD (5 MENIT)",
+                    f"VPS: {esc(node['name'])} ({esc(node['host'])}) • Ancaman Dibersihkan!",
+                    body,
+                    datetime.now().strftime("⏱️ %d %b %Y • %H:%M:%S"),
+                )
+                safe_send(card)
+        except Exception as e:
+            logger.debug(f"Skip 5m security guard {node['name']}: {e}")
+
+        try:
+            ak_res = manager.check_and_heal_auth_keys(node, auto_heal=AUTO_HEAL_AUTH_KEYS)
+            if ak_res["status"] in ("healed", "tampered"):
+                f_txt = "\n".join(f"  • <code>{esc(manager.describe_ssh_key(k))}</code>" for k in ak_res["foreign"][:5])
+                title_ak = (
+                    f"🔑 [{esc(node['name'])}] AUTO-HEAL AUTHORIZED_KEYS"
+                    if ak_res["status"] == "healed"
+                    else f"🚨 [{esc(node['name'])}] SSH KEY ASING TERDETEKSI"
+                )
+                lines_ak = [node_label_line(node)]
+                if ak_res["foreign"]:
+                    lines_ak.append(f"• <b>Key Asing ({len(ak_res['foreign'])}):</b>\n{f_txt}")
+                if ak_res["missing"]:
+                    lines_ak.append(f"• <b>Key Sah Hilang/Dipulihkan:</b> <code>{len(ak_res['missing'])}</code>")
+                if ak_res["status"] == "healed":
+                    lines_ak.append("\n✅ <code>/root/.ssh/authorized_keys</code> otomatis dipulihkan ke daftar Whitelist Anda!")
+                else:
+                    lines_ak.append("\n⚠️ Auto-Heal SSH Keys sedang OFF. Klik tombol di bawah untuk memulihkan.")
+                kb = types.InlineKeyboardMarkup()
+                kb.add(types.InlineKeyboardButton("🔑 Buka SSH Keys Guard", callback_data=f"sec:ak:{nid}"))
+                card = format_card(
+                    title_ak,
+                    f"VPS: {esc(node['name'])} ({esc(node['host'])}) • Proteksi SSH Key",
+                    "\n".join(lines_ak),
+                )
+                safe_send(card, reply_markup=kb)
+        except Exception as e:
+            logger.debug(f"Skip auth_keys auto-heal {node['name']}: {e}")
 
     if node["type"] == "remote":
         try:
@@ -2334,8 +3479,9 @@ def inspect_node_security(node: dict, cpu_streaks: dict, last_audit_map: dict):
                 kb = types.InlineKeyboardMarkup()
                 kb.add(types.InlineKeyboardButton(f"🚫 Ban Permanen (UFW) {ip}", callback_data=f"b:{nid}:{ip}"))
                 card = format_card(
-                    f"🛡️ FAIL2BAN ALERT — {esc(node['name'])}",
-                    "Percobaan brute-force SSH diblokir",
+                    f"🛡️ [{esc(node['name'])}] FAIL2BAN ALERT",
+                    f"VPS: {esc(node['name'])} ({esc(node['host'])}) • Brute-force SSH diblokir",
+                    f"{node_label_line(node)}\n"
                     f"• <b>IP Penyerang:</b> <code>{esc(ip)}</code>\n<pre>{esc(line)}</pre>",
                 )
                 safe_send(card, reply_markup=kb)
@@ -2367,8 +3513,9 @@ def system_monitor_loop():
             prev_net, prev_net_time = cur_net, cur_net_time
             if (rx_mbps >= BW_THRESHOLD_MBPS or tx_mbps >= BW_THRESHOLD_MBPS) and (now - last_bw_alert.get("local", 0) > ALERT_COOLDOWN):
                 card = format_card(
-                    f"📈 LONJAKAN BANDWIDTH — {esc(local_node['name'])}",
-                    f"Melebihi ambang {BW_THRESHOLD_MBPS} Mbps",
+                    f"📈 [{esc(local_node['name'])}] LONJAKAN BANDWIDTH",
+                    f"VPS: {esc(local_node['name'])} ({esc(local_node['host'])}) • > {BW_THRESHOLD_MBPS} Mbps",
+                    f"{node_label_line(local_node)}\n"
                     f"• <b>RX:</b> <code>{rx_mbps:.1f} Mbps</code>\n• <b>TX:</b> <code>{tx_mbps:.1f} Mbps</code>",
                 )
                 safe_send(card)
@@ -2392,11 +3539,11 @@ def system_monitor_loop():
                     if st.get("online"):
                         tst = get_cached_tat_status(n, force_live=False)
                         summary_lines.append(
-                            f"🟢 <b>{esc(n['name'])}</b> ({tst['badge']})\n"
+                            f"🟢 <b>{esc(n['name'])}</b> (<code>{esc(n['host'])}</code>) • {tst['badge']}\n"
                             f"   CPU <code>{st['cpu']:.1f}%</code> | RAM <code>{st['ram_pct']:.1f}%</code> | Disk <code>{st['disk_pct']:.1f}%</code> | Up <code>{fmt_uptime(st['uptime_sec'])}</code>"
                         )
                     else:
-                        summary_lines.append(f"🔴 <b>{esc(n['name'])}</b> — <i>Offline</i>")
+                        summary_lines.append(f"🔴 <b>{esc(n['name'])}</b> (<code>{esc(n['host'])}</code>) — <i>Offline</i>")
                 summary_lines.append(f"\n🛡️ Total IP diblokir (24j): <code>{get_bans_last_24h()}</code>")
                 card = format_card(
                     "📅 LAPORAN HARIAN MULTI-VPS",
@@ -2404,6 +3551,26 @@ def system_monitor_loop():
                     "\n".join(summary_lines),
                 )
                 safe_send(card)
+
+            # Jadwal Auto-Backup Terenkripsi (hanya jalan jika ON DAN interval > 0)
+            if is_auto_backup_effective():
+                last_bk = get_last_auto_backup_ts()
+                if (now - last_bk) >= AUTO_BACKUP_INTERVAL_SEC:
+                    ok_bk, res_bk = send_encrypted_backup_now(is_auto=True)
+                    if not ok_bk:
+                        logger.error(f"Auto-backup gagal: {res_bk}")
+
+            # Jadwal Auto-Update Bot (hanya jalan jika AUTO_UPDATE_BOT ON & ada commit baru di GitHub)
+            global last_auto_update_check
+            if AUTO_UPDATE_BOT and (now - last_auto_update_check >= AUTO_UPDATE_INTERVAL_HOURS * 3600):
+                last_auto_update_check = now
+                has_new, old_sha, new_sha = manager.check_git_update_available(REPO_URL, REPO_BRANCH)
+                if has_new:
+                    safe_send(
+                        f"⬆️ <b>[{esc(local_node['name'])}] AUTO-UPDATE BOT TERDETEKSI</b>\n"
+                        f"Commit baru ditemukan di GitHub (<code>{esc(old_sha[:7])}</code> → <code>{esc(new_sha[:7])}</code>). Memulai update otomatis..."
+                    )
+                    trigger_self_update(ADMIN_CHAT_ID)
 
             time.sleep(4)
         except Exception as e:
@@ -2475,9 +3642,11 @@ def local_fail2ban_watcher_loop():
                         record_ban_event()
                         kb = types.InlineKeyboardMarkup()
                         kb.add(types.InlineKeyboardButton(f"🚫 Ban Permanen (UFW) {ip}", callback_data=f"b:local:{ip}"))
+                        local_n = manager.get_node("local")
                         card = format_card(
-                            "🛡️ FAIL2BAN ALERT — Local",
-                            "Percobaan brute-force SSH diblokir",
+                            f"🛡️ [{esc(local_n['name'])}] FAIL2BAN ALERT",
+                            f"VPS: {esc(local_n['name'])} ({esc(local_n['host'])}) • Brute-force SSH diblokir",
+                            f"{node_label_line(local_n)}\n"
                             f"• <b>IP Penyerang:</b> <code>{esc(ip)}</code>\n<pre>{esc(line.strip())}</pre>",
                         )
                         safe_send(card, reply_markup=kb)
@@ -2488,7 +3657,16 @@ def local_fail2ban_watcher_loop():
 
 if __name__ == "__main__":
     load_whitelist()
-    manager.check_audit(manager.get_node("local"))
+    local_boot = manager.get_node("local")
+    manager.check_audit(local_boot)
+    try:
+        manager.check_new_listen_ports(local_boot)
+    except Exception:
+        pass
+    try:
+        manager.check_and_heal_auth_keys(local_boot, auto_heal=False)
+    except Exception:
+        pass
     register_bot_commands()
 
     text, kb = get_dashboard_view()

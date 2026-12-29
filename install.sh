@@ -9,11 +9,11 @@ if [ "$EUID" -ne 0 ]; then
     exit 1
 fi
 
-echo "=== [1/5] Install dependensi sistem ==="
+echo "=== [1/6] Install dependensi sistem (Fail2Ban, UFW, Python, Unattended-Upgrades) ==="
 apt-get update -y
-apt-get install -y python3 python3-venv python3-pip ufw fail2ban curl git
+DEBIAN_FRONTEND=noninteractive apt-get install -y python3 python3-venv python3-pip ufw fail2ban curl git unattended-upgrades
 
-echo "=== [2/5] Menyalin file ke ${INSTALL_DIR} ==="
+echo "=== [2/6] Menyalin file ke ${INSTALL_DIR} ==="
 mkdir -p "${INSTALL_DIR}"
 cp "${SRC_DIR}/vps_guard.py" "${INSTALL_DIR}/"
 cp "${SRC_DIR}/vps_manager.py" "${INSTALL_DIR}/"
@@ -21,13 +21,22 @@ cp "${SRC_DIR}/ui_helpers.py" "${INSTALL_DIR}/"
 cp "${SRC_DIR}/requirements.txt" "${INSTALL_DIR}/"
 cp "${SRC_DIR}/.env.example" "${INSTALL_DIR}/"
 
+if [ -d "${SRC_DIR}/.git" ]; then
+    git -C "${SRC_DIR}" rev-parse HEAD > "${INSTALL_DIR}/.last_commit" 2>/dev/null || true
+fi
+
 if [ -f "${SRC_DIR}/scripts/update.sh" ]; then
     cp "${SRC_DIR}/scripts/update.sh" "${INSTALL_DIR}/update.sh"
     chmod 755 "${INSTALL_DIR}/update.sh"
     ln -sf "${INSTALL_DIR}/update.sh" /usr/local/bin/vps-guard-update
 fi
 
-echo "=== [3/5] Membuat Python virtual environment & install library ==="
+if [ -f "${SRC_DIR}/scripts/security-guard.sh" ]; then
+    cp "${SRC_DIR}/scripts/security-guard.sh" "${INSTALL_DIR}/security-guard.sh"
+    chmod 755 "${INSTALL_DIR}/security-guard.sh"
+fi
+
+echo "=== [3/6] Membuat Python virtual environment & install library ==="
 python3 -m venv "${INSTALL_DIR}/venv"
 "${INSTALL_DIR}/venv/bin/pip" install --upgrade pip
 "${INSTALL_DIR}/venv/bin/pip" install -r "${INSTALL_DIR}/requirements.txt"
@@ -124,21 +133,28 @@ PYEOF
     chmod 600 "${INSTALL_DIR}/.env"
 fi
 
-echo "=== [4/5] Memasang notifikasi login SSH ==="
+echo "=== [4/6] Memasang notifikasi login SSH ==="
 cp "${SRC_DIR}/scripts/ssh-alert.sh" /etc/profile.d/ssh-alert.sh
 chmod 755 /etc/profile.d/ssh-alert.sh
 
-echo "=== [5/5] Mengaktifkan & me-restart systemd service ==="
+echo "=== [5/6] Memasang systemd service & timer security-guard (tiap 5 menit) ==="
 cp "${SRC_DIR}/systemd/vps-guard.service" /etc/systemd/system/vps-guard.service
+cp "${SRC_DIR}/systemd/vps-security-guard.service" /etc/systemd/system/vps-security-guard.service
+cp "${SRC_DIR}/systemd/vps-security-guard.timer" /etc/systemd/system/vps-security-guard.timer
+
+echo "=== [6/6] Mengaktifkan Fail2Ban, Unattended-Upgrades, Security-Guard Timer & Bot ==="
 systemctl daemon-reload
 systemctl enable fail2ban
 systemctl restart fail2ban || systemctl start fail2ban
+systemctl enable --now unattended-upgrades 2>/dev/null || true
+systemctl enable --now vps-security-guard.timer
 systemctl enable vps-guard
 systemctl restart vps-guard
 
 echo ""
-echo "✅ Instalasi / Upgrade VPS Guard Bot v5 selesai!"
+echo "✅ Instalasi / Upgrade VPS Guard Bot v6.1 selesai!"
 echo "Cek status bot     : systemctl status vps-guard"
+echo "Cek timer 5 menit  : systemctl list-timers vps-security-guard.timer"
 echo "Cek log bot        : journalctl -u vps-guard -f"
 echo "Update cepat       : vps-guard-update  (atau /update di Telegram)"
 echo "Ganti password bot : python3 /opt/vps-guard/vps_guard.py --set-term-pass"

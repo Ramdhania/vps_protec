@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Modern Telegram UI Helpers for VPS Guard Bot v5.3.
+Modern Telegram UI Helpers for VPS Guard Bot v6.1.
 Provides sleek cards, visual progress bars, status badges, and clean inline keyboards.
 """
 
@@ -56,6 +56,7 @@ def build_dashboard_keyboard(
     total_nodes: int,
     terminal_unlocked: bool,
     tat_short_badge: str = "Cek Status",
+    panic_active: bool = False,
 ) -> types.InlineKeyboardMarkup:
     kb = types.InlineKeyboardMarkup(row_width=2)
 
@@ -67,15 +68,13 @@ def build_dashboard_keyboard(
         )
     )
 
-    # Baris 2: Live TAT Agent Guard
+    # Baris 2: Cloud Agents & Security Hub
     kb.add(
-        types.InlineKeyboardButton(
-            f"🛡️ TAT Guard  •  {tat_short_badge}",
-            callback_data="m:tat",
-        )
+        types.InlineKeyboardButton(f"🛡️ Cloud Guard • {tat_short_badge}", callback_data="m:tat"),
+        types.InlineKeyboardButton("🧰 Security Hub", callback_data="m:sec"),
     )
 
-    # Baris 3-6: Monitoring & Keamanan (simetris 2 kolom)
+    # Baris 3-6: Monitoring & Keamanan
     kb.add(
         types.InlineKeyboardButton("📊 Status VPS", callback_data="m:status"),
         types.InlineKeyboardButton("🔥 Top Proses", callback_data="m:top"),
@@ -88,9 +87,10 @@ def build_dashboard_keyboard(
         types.InlineKeyboardButton("👤 User SSH", callback_data="m:who"),
         types.InlineKeyboardButton("⚙️ Services", callback_data="m:svc"),
     )
+    panic_btn_text = "🚨 Panic: AKTIF!" if panic_active else "🚨 Panic Mode"
     kb.add(
         types.InlineKeyboardButton("🔍 Audit File", callback_data="m:audit"),
-        types.InlineKeyboardButton("🔄 Reboot VPS", callback_data="m:reboot"),
+        types.InlineKeyboardButton(panic_btn_text, callback_data="m:panic"),
     )
 
     # Baris 7: Terminal VPS
@@ -102,10 +102,16 @@ def build_dashboard_keyboard(
         )
     )
 
-    # Baris 8: Whitelist Pengecualian & Update Bot
+    # Baris 8: Whitelist & Backup
     kb.add(
         types.InlineKeyboardButton("✅ Whitelist", callback_data="m:wl"),
+        types.InlineKeyboardButton("💾 Backup Bot", callback_data="m:backup"),
+    )
+
+    # Baris 9: Update & Reboot
+    kb.add(
         types.InlineKeyboardButton("⬆️ Update Bot", callback_data="m:update"),
+        types.InlineKeyboardButton("🔄 Reboot VPS", callback_data="m:reboot"),
     )
     kb.add(
         types.InlineKeyboardButton("🔄 Refresh Dashboard", callback_data="m:home"),
@@ -122,12 +128,75 @@ def build_back_refresh_keyboard(refresh_cb: str) -> types.InlineKeyboardMarkup:
     return kb
 
 
+def build_security_hub_keyboard(
+    node_id: str,
+    auto_heal: bool,
+    auto_kill_miner: bool,
+    auto_kill_cpu: bool,
+    cpu_kill_thr: float = 95.0,
+) -> types.InlineKeyboardMarkup:
+    kb = types.InlineKeyboardMarkup(row_width=2)
+    kb.add(
+        types.InlineKeyboardButton("🕵️ Scan Siluman", callback_data=f"sec:stealth:{node_id}"),
+        types.InlineKeyboardButton("🔓 Port LISTEN", callback_data=f"sec:ports:{node_id}"),
+    )
+    kb.add(
+        types.InlineKeyboardButton("🛡️ Watchdog", callback_data=f"sec:wd:{node_id}"),
+        types.InlineKeyboardButton("🔑 SSH Keys Guard", callback_data=f"sec:ak:{node_id}"),
+    )
+    kb.add(
+        types.InlineKeyboardButton("🧹 Run Guard 5m", callback_data=f"sec:guard:{node_id}"),
+        types.InlineKeyboardButton("🩹 Security Patch", callback_data=f"sec:patch:{node_id}"),
+    )
+    kb.add(
+        types.InlineKeyboardButton(
+            f"🤖 Auto-Kill Miner: {'ON ✅' if auto_kill_miner else 'OFF ❌'}",
+            callback_data="sec:akmtoggle",
+        ),
+        types.InlineKeyboardButton(
+            f"⚡ Kill CPU≥{int(cpu_kill_thr)}%: {'ON ✅' if auto_kill_cpu else 'OFF ❌'}",
+            callback_data="sec:akctoggle",
+        ),
+    )
+    heal_label = "🤖 Auto-Heal Watchdog: ON ✅" if auto_heal else "🤖 Auto-Heal Watchdog: OFF ❌"
+    kb.add(types.InlineKeyboardButton(heal_label, callback_data="sec:wdtoggle"))
+    kb.add(
+        types.InlineKeyboardButton("🔄 Refresh", callback_data="m:sec"),
+        types.InlineKeyboardButton("🏠 Dashboard", callback_data="m:home"),
+    )
+    return kb
+
+
+def build_auth_keys_keyboard(node_id: str, auto_heal_ak: bool, has_wl: bool) -> types.InlineKeyboardMarkup:
+    kb = types.InlineKeyboardMarkup(row_width=2)
+    kb.add(
+        types.InlineKeyboardButton("🔄 Sync Key Saat Ini", callback_data=f"sec:aksync:{node_id}"),
+    )
+    if has_wl:
+        kb.add(
+            types.InlineKeyboardButton("🛠️ Auto-Heal Keys Sekarang", callback_data=f"sec:akheal:{node_id}"),
+        )
+    kb.add(
+        types.InlineKeyboardButton(
+            f"🤖 Auto-Heal SSH Keys: {'ON ✅' if auto_heal_ak else 'OFF ❌'}",
+            callback_data="sec:aktoggle",
+        )
+    )
+    kb.add(
+        types.InlineKeyboardButton("⬅️ Security Hub", callback_data="m:sec"),
+        types.InlineKeyboardButton("🏠 Dashboard", callback_data="m:home"),
+    )
+    return kb
+
+
 def build_tat_keyboard(
     node_id: str,
     is_active: bool,
     is_masked: bool,
     has_artifacts: bool,
     auto_block: bool,
+    other_active_count: int = 0,
+    cloud_init_unmasked: bool = False,
 ) -> types.InlineKeyboardMarkup:
     kb = types.InlineKeyboardMarkup(row_width=2)
 
@@ -136,6 +205,22 @@ def build_tat_keyboard(
             types.InlineKeyboardButton(
                 "🛑 Matikan & Mask tat_agent Sekarang",
                 callback_data=f"tat:kill:{node_id}",
+            )
+        )
+
+    if cloud_init_unmasked:
+        kb.add(
+            types.InlineKeyboardButton(
+                "🛑 Mask & Nonaktifkan cloud-init",
+                callback_data=f"tat:ci:{node_id}",
+            )
+        )
+
+    if other_active_count > 0 or cloud_init_unmasked:
+        kb.add(
+            types.InlineKeyboardButton(
+                "🛑 Mask Semua Cloud Agent + cloud-init",
+                callback_data=f"tat:killall:{node_id}",
             )
         )
 
@@ -152,6 +237,91 @@ def build_tat_keyboard(
 
     kb.add(
         types.InlineKeyboardButton("🔄 Refresh Live", callback_data="m:tat"),
+        types.InlineKeyboardButton("🏠 Dashboard", callback_data="m:home"),
+    )
+    return kb
+
+
+def build_panic_keyboard(node_id: str, panic_active: bool) -> types.InlineKeyboardMarkup:
+    kb = types.InlineKeyboardMarkup(row_width=2)
+    if panic_active:
+        kb.add(
+            types.InlineKeyboardButton(
+                "✅ NONAKTIFKAN PANIC MODE (Pulihkan SSH)",
+                callback_data=f"pn:off:{node_id}",
+            )
+        )
+    else:
+        kb.add(
+            types.InlineKeyboardButton(
+                "🚨 AKTIFKAN PANIC MODE (Lockdown)",
+                callback_data=f"pn:ask:{node_id}",
+            )
+        )
+    kb.add(
+        types.InlineKeyboardButton("🔄 Refresh", callback_data="m:panic"),
+        types.InlineKeyboardButton("🏠 Dashboard", callback_data="m:home"),
+    )
+    return kb
+
+
+def build_patch_keyboard(node_id: str, ua_active: bool) -> types.InlineKeyboardMarkup:
+    kb = types.InlineKeyboardMarkup(row_width=2)
+    kb.add(
+        types.InlineKeyboardButton("🩹 Pasang Update OS Sekarang", callback_data=f"sec:patchrun:{node_id}"),
+    )
+    if ua_active:
+        kb.add(
+            types.InlineKeyboardButton("🛑 Matikan Auto-Security Patch OS", callback_data=f"sec:uadisable:{node_id}"),
+        )
+    else:
+        kb.add(
+            types.InlineKeyboardButton("⚙️ Aktifkan Auto-Security Patch OS", callback_data=f"sec:uaenable:{node_id}"),
+        )
+    kb.add(
+        types.InlineKeyboardButton("⬅️ Security Hub", callback_data="m:sec"),
+        types.InlineKeyboardButton("🏠 Dashboard", callback_data="m:home"),
+    )
+    return kb
+
+
+def build_backup_keyboard(auto_enabled: bool, interval_sec: int) -> types.InlineKeyboardMarkup:
+    kb = types.InlineKeyboardMarkup(row_width=3)
+    if auto_enabled and interval_sec > 0:
+        toggle_txt = "🤖 Auto-Backup: ON ✅ (Klik untuk OFF)"
+    elif auto_enabled:
+        toggle_txt = "🟡 Auto-Backup: ON (Pilih Jadwal / Klik OFF)"
+    else:
+        toggle_txt = "🤖 Auto-Backup: OFF ❌ (Klik untuk ON)"
+
+    kb.add(types.InlineKeyboardButton(toggle_txt, callback_data="bk:toggle"))
+
+    # Jadwal HANYA bisa diset saat Auto-Backup ON!
+    if auto_enabled:
+        kb.add(
+            types.InlineKeyboardButton("⏱️ 6 Jam", callback_data="bk:set:6h"),
+            types.InlineKeyboardButton("⏱️ 12 Jam", callback_data="bk:set:12h"),
+            types.InlineKeyboardButton("📅 1 Hari", callback_data="bk:set:1d"),
+        )
+        kb.add(
+            types.InlineKeyboardButton("📅 3 Hari", callback_data="bk:set:3d"),
+            types.InlineKeyboardButton("📅 7 Hari", callback_data="bk:set:7d"),
+            types.InlineKeyboardButton("⌨️ Custom", callback_data="bk:custom"),
+        )
+
+    kb.add(
+        types.InlineKeyboardButton("💾 Backup Sekarang", callback_data="bk:run"),
+        types.InlineKeyboardButton("🏠 Dashboard", callback_data="m:home"),
+    )
+    return kb
+
+
+def build_update_keyboard(auto_update_on: bool) -> types.InlineKeyboardMarkup:
+    kb = types.InlineKeyboardMarkup(row_width=2)
+    auto_lbl = "🤖 Auto-Update Bot: ON ✅" if auto_update_on else "🤖 Auto-Update Bot: OFF ❌"
+    kb.add(types.InlineKeyboardButton(auto_lbl, callback_data="upd:toggle"))
+    kb.add(
+        types.InlineKeyboardButton("⬆️ Update Sekarang", callback_data="upd:confirm"),
         types.InlineKeyboardButton("🏠 Dashboard", callback_data="m:home"),
     )
     return kb
@@ -211,6 +381,9 @@ def build_vps_manage_keyboard(nodes: list) -> types.InlineKeyboardMarkup:
             types.InlineKeyboardButton(f"🗑️ Hapus {name}", callback_data=f"v:delask:{nid}"),
         )
     kb.add(
+        types.InlineKeyboardButton("✏️ Ubah Nama VPS Lokal", callback_data="v:ren:local"),
+    )
+    kb.add(
         types.InlineKeyboardButton("➕ Tambah VPS", callback_data="v:add"),
         types.InlineKeyboardButton("⬅️ Daftar VPS", callback_data="v:list"),
     )
@@ -225,7 +398,10 @@ def build_vps_detail_keyboard(node_id: str) -> types.InlineKeyboardMarkup:
         types.InlineKeyboardButton("🔔 Pasang SSH Alert", callback_data=f"v:sshhook:{node_id}"),
     )
     kb.add(
+        types.InlineKeyboardButton("✏️ Ubah Nama VPS", callback_data=f"v:ren:{node_id}"),
         types.InlineKeyboardButton("✅ Jadikan Aktif", callback_data=f"v:sel:{node_id}"),
+    )
+    kb.add(
         types.InlineKeyboardButton("🗑️ Hapus VPS", callback_data=f"v:delask:{node_id}"),
     )
     kb.add(
