@@ -47,6 +47,46 @@ KNOWN_ATTACKER_IPS = {
     "43.156.140.78",
 }
 
+KNOWN_MINER_PROCS = {
+    "xmrig",
+    "minerd",
+    "cpuminer",
+    "ethminer",
+    "nbminer",
+    "t-rex",
+    "kdevtmpfsi",
+    "kinsing",
+    "cache-sync",
+    "nanominer",
+    "gminer",
+    "lolminer",
+    "srbminer",
+    "bzminer",
+}
+
+
+def proc_matches_whitelist(proc_name: str, whitelist_procs: set) -> bool:
+    """Cocokkan nama proses dengan whitelist (simetris untuk pemotongan 15-char Linux /proc/pid/comm)."""
+    if not proc_name or not whitelist_procs:
+        return False
+    p = proc_name.strip().lower()
+    if not p or p == "unknown":
+        return False
+    for raw in whitelist_procs:
+        w = raw.strip().lower()
+        if not w:
+            continue
+        if p == w or (len(p) >= 15 and len(w) >= 15 and p[:15] == w[:15]):
+            return True
+    return False
+
+
+def is_known_miner_proc(proc_name: str) -> bool:
+    if not proc_name:
+        return False
+    p = proc_name.strip().lower()
+    return any(m in p for m in KNOWN_MINER_PROCS)
+
 TELEGRAM_NETS = [
     ipaddress.ip_network(cidr)
     for cidr in (
@@ -176,8 +216,10 @@ echo "$rx1 $tx1 $rx2 $tx2"
 
 REMOTE_CONN_SCRIPT = """
 if command -v ss >/dev/null 2>&1; then
+    ss -ntlpH 2>/dev/null | awk '{print "LS|"$4}'
     ss -ntupH 2>/dev/null | sed 's/^/SS|/'
 elif command -v netstat >/dev/null 2>&1; then
+    netstat -ntlp 2>/dev/null | tail -n +3 | awk '{print "LS|"$4}'
     netstat -ntup 2>/dev/null | tail -n +3 | sed 's/^/NS|/'
 fi
 """
@@ -328,6 +370,9 @@ def classify_ip_connection(
     procs: set,
     mining_ports: set,
     conn_threshold: int,
+    whitelist_procs: set = None,
+    whitelist_ports: set = None,
+    whitelist_ips: set = None,
 ) -> dict:
     """
     Mengembalikan pemilik/fungsi IP dan status keamanannya untuk menu 🔌 Koneksi IP.
@@ -354,15 +399,43 @@ def classify_ip_connection(
             "vital": False,
         }
 
-    # 2. Mining Pool Port
-    matched_mining = sorted(p for p in rports if p in mining_ports)
-    if matched_mining:
-        p_str = ",".join(str(p) for p in matched_mining[:2])
+    wl_procs = whitelist_procs or set()
+    wl_ports = whitelist_ports or set()
+    wl_ips = whitelist_ips or set()
+
+    # 1b. IP Whitelist Pengguna
+    if ip_str in wl_ips:
+        suffix = f" ({proc_hint})" if proc_hint else ""
+        return {
+            "owner": f"IP Pengecualian / Whitelist{suffix}",
+            "status": "🟢 AMAN (Whitelist)",
+            "level": "safe",
+            "vital": False,
+        }
+
+    # 2. Mining Pool Port / Known Miner Process (dengan pengecualian Whitelist)
+    effective_mining_ports = set(mining_ports) - set(wl_ports)
+    all_procs_whitelisted = bool(proc_list) and all(
+        proc_matches_whitelist(p, wl_procs) and not is_known_miner_proc(p) for p in proc_list
+    )
+    has_known_miner = any(is_known_miner_proc(p) for p in proc_list)
+    matched_mining = sorted(p for p in rports if p in effective_mining_ports)
+
+    if has_known_miner or (matched_mining and not all_procs_whitelisted):
+        p_str = ",".join(str(p) for p in matched_mining[:2]) if matched_mining else "Miner"
         suffix = f" • {proc_hint}" if proc_hint else ""
         return {
             "owner": f"Indikasi Pool Mining (Port {p_str}{suffix})",
             "status": "🔴 BERBAHAYA (Miner!)",
             "level": "danger",
+            "vital": False,
+        }
+
+    if all_procs_whitelisted:
+        return {
+            "owner": f"Layanan Terpercaya / Whitelist ({proc_hint})",
+            "status": "🟢 AMAN (Whitelist Proses)",
+            "level": "safe",
             "vital": False,
         }
 
@@ -935,23 +1008,64 @@ class MultiVPSManager:
         node: dict,
         mining_ports: set,
         conn_threshold: int = 100,
+        whitelist_procs: set = None,
+        whitelist_ports: set = None,
+        whitelist_ips: set = None,
     ) -> tuple[list, list]:
         """
         Mengembalikan:
-        - detailed_ips: list dict {ip, count, owner, status, level, vital, procs, rports, lports}
-        - mining_hits: list dict {ip, port, pid, name}
+        - detailed_ips: list dict {ip, count, owner, status, level, vital, procs}
+        - mining_hits: list dict {ip, port, pid, name, reason} (sudah difilter inbound & whitelist)
         """
+        wl_procs = whitelist_procs or set()
+        wl_ports = whitelist_ports or set()
+        wl_ips = whitelist_ips or set()
+        effective_mining_ports = set(mining_ports) - set(wl_ports)
+
         ip_counts = Counter()
         ip_rports = defaultdict(set)
         ip_lports = defaultdict(set)
         ip_procs = defaultdict(set)
+        listen_ports = set()
         mining_hits = []
+        seen_hit_keys = set()
+
+        def _maybe_record_mining(rip: str, rport: int, lport: int, pid: int, pname: str, is_outbound_state: bool):
+            if not is_outbound_state:
+                return
+            if rip in wl_ips:
+                return
+            is_inbound = lport in listen_ports
+            known_miner = is_known_miner_proc(pname)
+            if not known_miner:
+                if is_inbound:
+                    return
+                if rport not in effective_mining_ports:
+                    return
+                if proc_matches_whitelist(pname, wl_procs):
+                    return
+
+            hkey = (rip, rport, pid, pname)
+            if hkey in seen_hit_keys:
+                return
+            seen_hit_keys.add(hkey)
+            reason = "Proses miner dikenal terdeteksi!" if known_miner else "Outbound ke port mining terdeteksi!"
+            mining_hits.append({
+                "ip": rip,
+                "port": rport,
+                "pid": pid,
+                "name": pname,
+                "reason": reason,
+            })
 
         if node["type"] == "local":
             try:
                 conns = psutil.net_connections(kind="inet")
             except psutil.AccessDenied:
                 conns = []
+            for c in conns:
+                if c.status == "LISTEN" and c.laddr and c.laddr.port:
+                    listen_ports.add(c.laddr.port)
             pid_name_cache = {}
             for c in conns:
                 if not c.raddr:
@@ -977,11 +1091,20 @@ class MultiVPSManager:
                     pname = pid_name_cache[pid]
                     if pname != "unknown":
                         ip_procs[rip].add(pname)
-                if rport in mining_ports and c.status in ("ESTABLISHED", "SYN_SENT"):
-                    mining_hits.append({"ip": rip, "port": rport, "pid": pid, "name": pname})
+                _maybe_record_mining(
+                    rip, rport, lport, pid, pname,
+                    c.status in ("ESTABLISHED", "SYN_SENT"),
+                )
         else:
             _, out = self.run_cmd(node, REMOTE_CONN_SCRIPT, timeout=10)
-            for raw_line in out.splitlines():
+            raw_lines = out.splitlines()
+            for raw_line in raw_lines:
+                if raw_line.startswith("LS|"):
+                    _, lp = self._split_host_port(raw_line[3:].strip())
+                    if lp:
+                        listen_ports.add(lp)
+
+            for raw_line in raw_lines:
                 if raw_line.startswith("SS|"):
                     parts = raw_line[3:].split()
                     if len(parts) < 6:
@@ -1034,8 +1157,10 @@ class MultiVPSManager:
 
                 if pname != "unknown":
                     ip_procs[rip].add(pname)
-                if rport in mining_ports and state in ("ESTAB", "SYN-SENT", "ESTABLISHED", "SYN_SENT"):
-                    mining_hits.append({"ip": rip, "port": rport, "pid": pid, "name": pname})
+                _maybe_record_mining(
+                    rip, rport, lport, pid, pname,
+                    state in ("ESTAB", "SYN-SENT", "ESTABLISHED", "SYN_SENT"),
+                )
 
         detailed = []
         for ip, cnt in ip_counts.most_common(10):
@@ -1047,6 +1172,9 @@ class MultiVPSManager:
                 procs=ip_procs[ip],
                 mining_ports=mining_ports,
                 conn_threshold=conn_threshold,
+                whitelist_procs=wl_procs,
+                whitelist_ports=wl_ports,
+                whitelist_ips=wl_ips,
             )
             detailed.append({
                 "ip": ip,

@@ -15,6 +15,8 @@ from __future__ import annotations
 
 import os
 import io
+import re
+import json
 import sys
 import hmac
 import time
@@ -29,7 +31,7 @@ import threading
 import subprocess
 from datetime import datetime
 
-BOT_VERSION = "v5.2"
+BOT_VERSION = "v5.3"
 
 # =============================================================================
 # ENV LOADER & PBKDF2 PASSWORD HASHING (Tanpa dependency pihak ketiga)
@@ -151,8 +153,10 @@ from ui_helpers import (
     build_vps_list_keyboard,
     build_vps_manage_keyboard,
     build_vps_detail_keyboard,
+    build_whitelist_keyboard,
+    build_whitelist_delete_keyboard,
 )
-from vps_manager import MultiVPSManager, inspect_tat_log_line, KNOWN_ATTACKER_IPS
+from vps_manager import MultiVPSManager, inspect_tat_log_line, KNOWN_ATTACKER_IPS, proc_matches_whitelist, is_known_miner_proc
 
 load_env(ENV_PATH)
 
@@ -195,9 +199,29 @@ MONITORED_SERVICES = [
 
 MINING_PORTS = {
     int(p.strip()) for p in os.getenv(
-        "MINING_PORTS", "3333,4444,5555,7777,8888,9999,14433,14444,45560,45700"
+        "MINING_PORTS", "3333,3334,4444,14433,14444,14445,45560,45700"
     ).split(",") if p.strip().isdigit()
 }
+
+DEFAULT_WHITELIST_PROCS = [
+    s.strip() for s in os.getenv(
+        "WHITELIST_PROCS",
+        "dns-vless-serve,xray,v2ray,sing-box,dnstt-server,nginx,haproxy,dropbear",
+    ).split(",") if s.strip()
+]
+
+DEFAULT_WHITELIST_PORTS = [
+    int(p.strip()) for p in os.getenv(
+        "WHITELIST_PORTS",
+        "8888,7777,9999,5555",
+    ).split(",") if p.strip().isdigit()
+]
+
+DEFAULT_WHITELIST_IPS = [
+    ip.strip() for ip in os.getenv("WHITELIST_IPS", "").split(",") if ip.strip()
+]
+
+WHITELIST_FILE = os.path.join(BASE_DIR, "whitelist.json")
 
 FAIL2BAN_LOG = os.getenv("FAIL2BAN_LOG", "/var/log/fail2ban.log")
 TAT_LOG_FILE = os.getenv("TAT_LOG_FILE", "/usr/local/qcloud/tat_agent/log/tat_agent.log")
@@ -241,6 +265,102 @@ add_vps_wizard = {
     "data": {},
 }
 
+wl_wizard = {
+    "kind": None,  # proc | port | ip
+}
+
+whitelist_data = {
+    "procs": [],
+    "ports": [],
+    "ips": [],
+}
+
+
+def load_whitelist() -> dict:
+    with state_lock:
+        if os.path.exists(WHITELIST_FILE):
+            try:
+                with open(WHITELIST_FILE, "r", encoding="utf-8") as f:
+                    raw = json.load(f)
+                whitelist_data["procs"] = sorted({str(x).strip() for x in raw.get("procs", []) if str(x).strip()})
+                whitelist_data["ports"] = sorted({int(x) for x in raw.get("ports", []) if str(x).isdigit()})
+                whitelist_data["ips"] = sorted({str(x).strip() for x in raw.get("ips", []) if str(x).strip()})
+                return {k: list(v) for k, v in whitelist_data.items()}
+            except Exception as e:
+                logger.error(f"Gagal membaca whitelist.json: {e}")
+
+        whitelist_data["procs"] = sorted(set(DEFAULT_WHITELIST_PROCS))
+        whitelist_data["ports"] = sorted(set(DEFAULT_WHITELIST_PORTS))
+        whitelist_data["ips"] = sorted(set(DEFAULT_WHITELIST_IPS))
+        _save_whitelist_unlocked()
+        return {k: list(v) for k, v in whitelist_data.items()}
+
+
+def _save_whitelist_unlocked():
+    try:
+        with open(WHITELIST_FILE, "w", encoding="utf-8") as f:
+            json.dump(whitelist_data, f, indent=2)
+    except Exception as e:
+        logger.error(f"Gagal menyimpan whitelist.json: {e}")
+
+
+def get_whitelist_sets() -> tuple[set, set, set]:
+    with state_lock:
+        return set(whitelist_data["procs"]), set(whitelist_data["ports"]), set(whitelist_data["ips"])
+
+
+def get_whitelist_snapshot() -> dict:
+    with state_lock:
+        return {k: list(v) for k, v in whitelist_data.items()}
+
+
+def add_whitelist_item(kind: str, raw_val: str) -> tuple[bool, str]:
+    val = raw_val.strip()
+    if not val:
+        return False, "Nilai tidak boleh kosong."
+    with state_lock:
+        if kind == "proc":
+            clean = re.sub(r"[^A-Za-z0-9._\-+]", "", val)[:32]
+            if not clean:
+                return False, "Nama proses tidak valid."
+            if is_known_miner_proc(clean):
+                return False, f"Proses <code>{esc(clean)}</code> dikenal sebagai crypto miner sehingga tidak bisa di-whitelist."
+            if clean not in whitelist_data["procs"]:
+                whitelist_data["procs"] = sorted(set(whitelist_data["procs"]) | {clean})
+                _save_whitelist_unlocked()
+            return True, f"Proses <code>{esc(clean)}</code> ditambahkan ke Whitelist (tidak akan memicu alert mining/CPU palsu)."
+        if kind == "port":
+            if not val.isdigit() or not (1 <= int(val) <= 65535):
+                return False, "Port tidak valid (masukkan angka 1–65535)."
+            p = int(val)
+            if p not in whitelist_data["ports"]:
+                whitelist_data["ports"] = sorted(set(whitelist_data["ports"]) | {p})
+                _save_whitelist_unlocked()
+            return True, f"Port <code>{p}</code> ditambahkan ke Whitelist (dikecualikan dari deteksi pool mining)."
+        if kind == "ip":
+            valid_ip = _extract_valid_ip(val)
+            if not valid_ip:
+                return False, "Format IP tidak valid."
+            if valid_ip not in whitelist_data["ips"]:
+                whitelist_data["ips"] = sorted(set(whitelist_data["ips"]) | {valid_ip})
+                _save_whitelist_unlocked()
+            return True, f"IP <code>{esc(valid_ip)}</code> ditambahkan ke Whitelist (dikecualikan dari alert flood/mining)."
+    return False, "Tipe whitelist tidak dikenal."
+
+
+def remove_whitelist_item(kind: str, idx: int) -> tuple[bool, str]:
+    key_map = {"proc": "procs", "port": "ports", "ip": "ips"}
+    k = key_map.get(kind)
+    if not k:
+        return False, "Tipe tidak valid."
+    with state_lock:
+        arr = whitelist_data[k]
+        if idx < 0 or idx >= len(arr):
+            return False, "Item sudah dihapus atau tidak ditemukan."
+        removed = arr.pop(idx)
+        _save_whitelist_unlocked()
+        return True, f"Item <code>{esc(removed)}</code> dihapus dari Whitelist."
+
 
 # =============================================================================
 # REGISTER SLASH COMMAND MENU (Muncul otomatis saat user ketik `/`)
@@ -257,6 +377,7 @@ def register_bot_commands():
         types.BotCommand("who", "Cek User Login SSH & Tombol Kick"),
         types.BotCommand("services", "Cek Status Service Penting"),
         types.BotCommand("audit", "Audit File Sensitif (SHA-256)"),
+        types.BotCommand("whitelist", "Kelola Pengecualian (Proses/Port/IP)"),
         types.BotCommand("vps", "Kelola Multi-VPS (Tambah / Pindah)"),
         types.BotCommand("term", "Buka Terminal VPS (Password Bot)"),
         types.BotCommand("lock", "Kunci Sesi Terminal Sekarang"),
@@ -288,6 +409,7 @@ def reset_wizards(lock_terminal: bool = True):
     with state_lock:
         add_vps_wizard["step"] = None
         add_vps_wizard["data"] = {}
+        wl_wizard["kind"] = None
         term_state["awaiting_pw"] = False
         term_state["mode_active"] = False
         if lock_terminal:
@@ -675,7 +797,10 @@ def get_bandwidth_view(node: dict) -> tuple[str, types.InlineKeyboardMarkup]:
 
 def get_connections_view(node: dict) -> tuple[str, types.InlineKeyboardMarkup]:
     try:
-        detailed, mining_hits = manager.get_connections_detailed(node, MINING_PORTS, CONN_THRESHOLD)
+        wl_procs, wl_ports, wl_ips = get_whitelist_sets()
+        detailed, mining_hits = manager.get_connections_detailed(
+            node, MINING_PORTS, CONN_THRESHOLD, wl_procs, wl_ports, wl_ips
+        )
     except Exception as e:
         return format_card("🔌 KONEKSI IP", esc(node["name"]), f"❌ Error: <code>{esc(e)}</code>"), build_back_refresh_keyboard("m:conn")
 
@@ -821,6 +946,31 @@ def get_audit_view(node: dict) -> tuple[str, types.InlineKeyboardMarkup]:
         types.InlineKeyboardButton("🏠 Dashboard", callback_data="m:home"),
     )
     return text, kb
+
+
+def get_whitelist_view() -> tuple[str, types.InlineKeyboardMarkup]:
+    wl = get_whitelist_snapshot()
+    procs_str = ", ".join(f"<code>{esc(p)}</code>" for p in wl["procs"]) if wl["procs"] else "<i>(kosong)</i>"
+    ports_str = ", ".join(f"<code>{p}</code>" for p in wl["ports"]) if wl["ports"] else "<i>(kosong)</i>"
+    ips_str = ", ".join(f"<code>{esc(ip)}</code>" for ip in wl["ips"]) if wl["ips"] else "<i>(kosong)</i>"
+
+    eff_ports = sorted(MINING_PORTS - set(wl["ports"]))
+    eff_ports_str = ", ".join(str(p) for p in eff_ports) if eff_ports else "-"
+
+    body = (
+        f"<b>⚙️ Proses Dikecualikan ({len(wl['procs'])}):</b>\n{procs_str}\n\n"
+        f"<b>🔌 Port Dikecualikan ({len(wl['ports'])}):</b>\n{ports_str}\n\n"
+        f"<b>🌐 IP Dikecualikan ({len(wl['ips'])}):</b>\n{ips_str}\n\n"
+        f"• <b>Port Mining Aktif Diawasi:</b> <code>{esc(eff_ports_str)}</code>\n\n"
+        f"<blockquote>💡 Item di daftar ini tidak akan memicu alert palsu pada layanan milik Anda sendiri (seperti VPN/VLESS/Proxy), sementara proses miner asli (<code>xmrig</code>, dll.) tetap selalu terdeteksi.</blockquote>"
+    )
+    text = format_card(
+        "✅ WHITELIST & PENGECUALIAN",
+        "Kelola Proses, Port, & IP Terpercaya",
+        body,
+    )
+    has_items = bool(wl["procs"] or wl["ports"] or wl["ips"])
+    return text, build_whitelist_keyboard(has_items)
 
 
 def get_update_view() -> tuple[str, types.InlineKeyboardMarkup]:
@@ -1285,6 +1435,15 @@ def cmd_services(message):
     bot.reply_to(message, text, reply_markup=kb)
 
 
+@bot.message_handler(commands=["whitelist", "wl"])
+def cmd_whitelist(message):
+    if not is_admin_msg(message):
+        return
+    reset_wizards(lock_terminal=True)
+    text, kb = get_whitelist_view()
+    bot.reply_to(message, text, reply_markup=kb)
+
+
 @bot.message_handler(commands=["audit"])
 def cmd_audit(message):
     if not is_admin_msg(message):
@@ -1376,6 +1535,54 @@ def handle_callbacks(call):
         render_screen(ADMIN_CHAT_ID, text, kb, msg_id)
     elif data == "m:tat":
         text, kb = get_tat_view(active)
+        render_screen(ADMIN_CHAT_ID, text, kb, msg_id)
+    elif data == "m:wl":
+        reset_wizards(lock_terminal=True)
+        text, kb = get_whitelist_view()
+        render_screen(ADMIN_CHAT_ID, text, kb, msg_id)
+    elif data == "wl:delmenu":
+        wl = get_whitelist_snapshot()
+        card = format_card(
+            "🗑️ HAPUS ITEM WHITELIST",
+            "Klik item yang ingin dicabut dari pengecualian",
+            "Setelah dihapus, item tersebut akan kembali dipantau secara normal.",
+        )
+        render_screen(ADMIN_CHAT_ID, card, build_whitelist_delete_keyboard(wl), msg_id)
+    elif data.startswith("wl:add:"):
+        kind = data.split(":", 2)[2]
+        if kind not in ("proc", "port", "ip"):
+            return
+        reset_wizards(lock_terminal=True)
+        with state_lock:
+            wl_wizard["kind"] = kind
+        prompts = {
+            "proc": ("⚙️ TAMBAH WHITELIST PROSES", "Masukkan <b>nama proses</b> yang ingin dikecualikan.\n<i>Contoh:</i> <code>dns-vless-serve</code> atau <code>xray</code>"),
+            "port": ("🔌 TAMBAH WHITELIST PORT", "Masukkan <b>nomor port</b> (1–65535) yang ingin dikecualikan dari alert mining.\n<i>Contoh:</i> <code>8888</code>"),
+            "ip": ("🌐 TAMBAH WHITELIST IP", "Masukkan <b>alamat IP</b> terpercaya yang ingin dikecualikan.\n<i>Contoh:</i> <code>140.213.140.140</code>"),
+        }
+        title, body_p = prompts[kind]
+        kb = types.InlineKeyboardMarkup()
+        kb.add(types.InlineKeyboardButton("❌ Batal", callback_data="m:wl"))
+        render_screen(ADMIN_CHAT_ID, format_card(title, "Kirim nilai di chat ini", body_p), kb, msg_id)
+    elif data.startswith("wl:ap:"):
+        proc_val = data.split(":", 2)[2]
+        ok, msg = add_whitelist_item("proc", proc_val)
+        safe_send(f"{'✅' if ok else '❌'} {msg}")
+    elif data.startswith("wl:ao:"):
+        port_val = data.split(":", 2)[2]
+        ok, msg = add_whitelist_item("port", port_val)
+        safe_send(f"{'✅' if ok else '❌'} {msg}")
+    elif data.startswith("wl:ai:"):
+        ip_val = data.split(":", 2)[2]
+        ok, msg = add_whitelist_item("ip", ip_val)
+        safe_send(f"{'✅' if ok else '❌'} {msg}")
+    elif data.startswith("wl:dp:") or data.startswith("wl:do:") or data.startswith("wl:di:"):
+        prefix, idx_s = data.rsplit(":", 1)
+        kind_map = {"wl:dp": "proc", "wl:do": "port", "wl:di": "ip"}
+        if idx_s.isdigit():
+            ok, msg = remove_whitelist_item(kind_map[prefix], int(idx_s))
+            safe_send(f"{'🗑️' if ok else '❌'} {msg}")
+        text, kb = get_whitelist_view()
         render_screen(ADMIN_CHAT_ID, text, kb, msg_id)
     elif data == "m:update":
         text, kb = get_update_view()
@@ -1769,11 +1976,21 @@ def handle_text_messages(message):
 
     with state_lock:
         wiz_step = add_vps_wizard["step"]
+        wl_kind = wl_wizard["kind"]
         awaiting_pw = term_state["awaiting_pw"]
         mode_active = term_state["mode_active"]
 
     # Abaikan teks diawali "/" kecuali sedang di Mode Terminal aktif (mis. /opt/script.sh) atau input password
     if text.startswith("/") and not (mode_active or awaiting_pw or wiz_step in ("password", "key", "passphrase")):
+        return
+
+    if wl_kind:
+        with state_lock:
+            wl_wizard["kind"] = None
+        ok, msg = add_whitelist_item(wl_kind, text)
+        safe_send(f"{'✅' if ok else '❌'} {msg}")
+        wl_txt, wl_kb = get_whitelist_view()
+        safe_send(wl_txt, reply_markup=wl_kb)
         return
 
     if wiz_step:
@@ -1950,64 +2167,101 @@ def inspect_node_security(node: dict, cpu_streaks: dict, last_audit_map: dict):
     else:
         cpu_streaks[nid] = 0
 
+    wl_procs, wl_ports, wl_ips = get_whitelist_sets()
+
     needed_streak = 3 if node["type"] == "local" else 2
     if cpu_streaks[nid] >= needed_streak and (now - last_cpu_alert.get(nid, 0) > ALERT_COOLDOWN):
         procs = manager.get_top_processes(node, limit=3)
-        detail = "\n".join(
-            f"• PID <code>{p['pid']}</code> (<code>{esc(p['name'])}</code>) — <b>{p['cpu']:.1f}%</b>"
-            for p in procs
-        )
-        kb = types.InlineKeyboardMarkup(row_width=1)
-        for p in procs:
-            if p["pid"] > 1:
-                kb.add(types.InlineKeyboardButton(
-                    f"🔪 Matikan {p['name'][:14]} (PID {p['pid']})",
-                    callback_data=f"k:{nid}:{p['pid']}",
-                ))
-        card = format_card(
-            f"⚠️ CPU TINGGI ({cpu:.1f}%) — {esc(node['name'])}",
-            "Indikasi Crypto Miner / Beban Berlebih",
-            detail or "Tidak dapat mengambil daftar proses.",
-        )
-        safe_send(card, reply_markup=kb)
-        last_cpu_alert[nid] = now
+        suspicious_heavy = [
+            p for p in procs
+            if (p["cpu"] >= 25.0) and (is_known_miner_proc(p["name"]) or not proc_matches_whitelist(p["name"], wl_procs))
+        ]
+        if suspicious_heavy or not procs:
+            detail = "\n".join(
+                f"• PID <code>{p['pid']}</code> (<code>{esc(p['name'])}</code>) — <b>{p['cpu']:.1f}%</b>"
+                for p in procs
+            )
+            kb = types.InlineKeyboardMarkup(row_width=2)
+            for p in procs:
+                if p["pid"] > 1:
+                    row_btns = [
+                        types.InlineKeyboardButton(
+                            f"🔪 Kill {p['name'][:10]} ({p['pid']})",
+                            callback_data=f"k:{nid}:{p['pid']}",
+                        )
+                    ]
+                    clean_p = re.sub(r"[^A-Za-z0-9._\-+]", "", p["name"])[:24]
+                    if clean_p and not is_known_miner_proc(clean_p) and not proc_matches_whitelist(clean_p, wl_procs):
+                        row_btns.append(
+                            types.InlineKeyboardButton(
+                                f"✅ Abaikan {clean_p[:11]}",
+                                callback_data=f"wl:ap:{clean_p}",
+                            )
+                        )
+                    kb.add(*row_btns)
+            card = format_card(
+                f"⚠️ CPU TINGGI ({cpu:.1f}%) — {esc(node['name'])}",
+                "Indikasi Crypto Miner / Beban Berlebih",
+                detail or "Tidak dapat mengambil daftar proses.",
+            )
+            safe_send(card, reply_markup=kb)
+            last_cpu_alert[nid] = now
         cpu_streaks[nid] = 0
 
     try:
-        detailed, mining_hits = manager.get_connections_detailed(node, MINING_PORTS, CONN_THRESHOLD)
+        detailed, mining_hits = manager.get_connections_detailed(
+            node, MINING_PORTS, CONN_THRESHOLD, wl_procs, wl_ports, wl_ips
+        )
         for hit in mining_hits:
             akey = f"{nid}:{hit['ip']}:{hit['port']}"
             if now - last_miner_port_alert.get(akey, 0) > ALERT_COOLDOWN:
                 kb = types.InlineKeyboardMarkup(row_width=2)
-                btns = [types.InlineKeyboardButton(f"🚫 Ban {hit['ip']}", callback_data=f"b:{nid}:{hit['ip']}")]
+                row1 = [types.InlineKeyboardButton(f"🚫 Ban {hit['ip']}", callback_data=f"b:{nid}:{hit['ip']}")]
                 if hit["pid"] > 1:
-                    btns.insert(0, types.InlineKeyboardButton(f"🔪 Kill PID {hit['pid']}", callback_data=f"k:{nid}:{hit['pid']}"))
-                kb.add(*btns)
+                    row1.insert(0, types.InlineKeyboardButton(f"🔪 Kill PID {hit['pid']}", callback_data=f"k:{nid}:{hit['pid']}"))
+                kb.add(*row1)
+
+                row2 = []
+                clean_p = re.sub(r"[^A-Za-z0-9._\-+]", "", hit["name"])[:24]
+                if clean_p and clean_p != "unknown" and not is_known_miner_proc(clean_p):
+                    row2.append(types.InlineKeyboardButton(f"✅ Abaikan {clean_p[:12]}", callback_data=f"wl:ap:{clean_p}"))
+                if hit["port"]:
+                    row2.append(types.InlineKeyboardButton(f"✅ Abaikan Port {hit['port']}", callback_data=f"wl:ao:{hit['port']}"))
+                if row2:
+                    kb.add(*row2)
+
                 card = format_card(
                     f"⛏️ KONEKSI POOL MINING — {esc(node['name'])}",
-                    "Outbound ke port mining terdeteksi!",
+                    hit.get("reason", "Outbound ke port mining terdeteksi!"),
                     f"• <b>Tujuan:</b> <code>{esc(hit['ip'])}:{hit['port']}</code>\n"
-                    f"• <b>Proses:</b> <code>{esc(hit['name'])}</code> (PID <code>{hit['pid']}</code>)",
+                    f"• <b>Proses:</b> <code>{esc(hit['name'])}</code> (PID <code>{hit['pid']}</code>)\n\n"
+                    f"<blockquote>💡 Jika ini adalah layanan Anda sendiri, klik <b>✅ Abaikan</b> di bawah agar tidak muncul lagi.</blockquote>",
                 )
                 safe_send(card, reply_markup=kb)
                 last_miner_port_alert[akey] = now
 
         for item in detailed:
-            if item["vital"]:
+            if item["vital"] or item["ip"] in wl_ips:
                 continue
             ip, cnt = item["ip"], item["count"]
             dkey = f"{nid}:{ip}"
             if cnt >= CONN_THRESHOLD and (now - last_ddos_alert.get(dkey, 0) > ALERT_COOLDOWN):
-                kb = types.InlineKeyboardMarkup()
+                kb = types.InlineKeyboardMarkup(row_width=2)
                 if AUTO_BAN_DDOS:
                     ok, res_msg = manager.ufw_ban(node, ip)
                     if ok:
                         record_ban_event()
                     action_text = res_msg
-                    kb.add(types.InlineKeyboardButton(f"✅ Unban {ip}", callback_data=f"u:{nid}:{ip}"))
+                    kb.add(
+                        types.InlineKeyboardButton(f"✅ Unban {ip}", callback_data=f"u:{nid}:{ip}"),
+                        types.InlineKeyboardButton("✅ Whitelist IP", callback_data=f"wl:ai:{ip}"),
+                    )
                 else:
-                    action_text = "Klik tombol di bawah untuk memblokir IP ini:"
-                    kb.add(types.InlineKeyboardButton(f"🚫 Blokir IP {ip}", callback_data=f"b:{nid}:{ip}"))
+                    action_text = "Klik tombol di bawah untuk memblokir atau mengecualikan IP ini:"
+                    kb.add(
+                        types.InlineKeyboardButton(f"🚫 Blokir IP {ip}", callback_data=f"b:{nid}:{ip}"),
+                        types.InlineKeyboardButton("✅ Whitelist IP", callback_data=f"wl:ai:{ip}"),
+                    )
                 card = format_card(
                     f"🚨 INDIKASI FLOOD / DDOS — {esc(node['name'])}",
                     f"IP {esc(ip)} membuka {cnt} koneksi bersamaan",
@@ -2233,6 +2487,7 @@ def local_fail2ban_watcher_loop():
 
 
 if __name__ == "__main__":
+    load_whitelist()
     manager.check_audit(manager.get_node("local"))
     register_bot_commands()
 

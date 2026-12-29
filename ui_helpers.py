@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Modern Telegram UI Helpers for VPS Guard Bot v5.
+Modern Telegram UI Helpers for VPS Guard Bot v5.3.
 Provides sleek cards, visual progress bars, status badges, and clean inline keyboards.
 """
 
@@ -102,10 +102,13 @@ def build_dashboard_keyboard(
         )
     )
 
-    # Baris 8: Update Bot & Refresh Dashboard
+    # Baris 8: Whitelist Pengecualian & Update Bot
     kb.add(
+        types.InlineKeyboardButton("✅ Whitelist", callback_data="m:wl"),
         types.InlineKeyboardButton("⬆️ Update Bot", callback_data="m:update"),
-        types.InlineKeyboardButton("🔄 Refresh", callback_data="m:home"),
+    )
+    kb.add(
+        types.InlineKeyboardButton("🔄 Refresh Dashboard", callback_data="m:home"),
     )
     return kb
 
@@ -227,6 +230,40 @@ def build_vps_detail_keyboard(node_id: str) -> types.InlineKeyboardMarkup:
     )
     kb.add(
         types.InlineKeyboardButton("⬅️ Kelola VPS", callback_data="v:manage"),
+        types.InlineKeyboardButton("🏠 Dashboard", callback_data="m:home"),
+    )
+    return kb
+
+
+def build_whitelist_keyboard(has_items: bool) -> types.InlineKeyboardMarkup:
+    kb = types.InlineKeyboardMarkup(row_width=3)
+    kb.add(
+        types.InlineKeyboardButton("➕ Proses", callback_data="wl:add:proc"),
+        types.InlineKeyboardButton("➕ Port", callback_data="wl:add:port"),
+        types.InlineKeyboardButton("➕ IP", callback_data="wl:add:ip"),
+    )
+    if has_items:
+        kb.add(types.InlineKeyboardButton("🗑️ Hapus Item Whitelist", callback_data="wl:delmenu"))
+    kb.add(
+        types.InlineKeyboardButton("🔄 Refresh", callback_data="m:wl"),
+        types.InlineKeyboardButton("🏠 Dashboard", callback_data="m:home"),
+    )
+    return kb
+
+
+def build_whitelist_delete_keyboard(wl_data: dict) -> types.InlineKeyboardMarkup:
+    kb = types.InlineKeyboardMarkup(row_width=2)
+    btns = []
+    for idx, p in enumerate(wl_data.get("procs", [])[:12]):
+        btns.append(types.InlineKeyboardButton(f"❌ Proc: {p[:14]}", callback_data=f"wl:dp:{idx}"))
+    for idx, port in enumerate(wl_data.get("ports", [])[:10]):
+        btns.append(types.InlineKeyboardButton(f"❌ Port: {port}", callback_data=f"wl:do:{idx}"))
+    for idx, ip in enumerate(wl_data.get("ips", [])[:8]):
+        btns.append(types.InlineKeyboardButton(f"❌ IP: {ip[:16]}", callback_data=f"wl:di:{idx}"))
+    if btns:
+        kb.add(*btns)
+    kb.add(
+        types.InlineKeyboardButton("⬅️ Kembali Whitelist", callback_data="m:wl"),
         types.InlineKeyboardButton("🏠 Dashboard", callback_data="m:home"),
     )
     return kb

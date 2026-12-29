@@ -1,6 +1,6 @@
 # 🛡️ VPS Guard Telegram Bot v5 — Multi-VPS & Anti-TAT Guard Edition
 
-Bot Telegram modern (v5.2) untuk memantau, mengamankan, dan mengontrol **banyak VPS Linux sekaligus dari 1 bot Telegram**—dilengkapi **Anti-TAT Agent Guard (live status + auto-block serangan root Tencent TAT)**, **analisis pemilik & keamanan IP koneksi**, **tombol Kick user SSH aktif**, **perintah update otomatis**, **menu slash `/` otomatis di Telegram**, serta **Terminal VPS berpassword khusus bot dengan Strict Auto-Lock**.
+Bot Telegram modern (v5.3) untuk memantau, mengamankan, dan mengontrol **banyak VPS Linux sekaligus dari 1 bot Telegram**—dilengkapi **Anti-TAT Agent Guard (live status + auto-block serangan root Tencent TAT)**, **analisis pemilik & keamanan IP koneksi**, **tombol Kick user SSH aktif**, **perintah update otomatis**, **menu slash `/` otomatis di Telegram**, serta **Terminal VPS berpassword khusus bot dengan Strict Auto-Lock**.
 
 ---
 
@@ -10,6 +10,10 @@ Bot Telegram modern (v5.2) untuk memantau, mengamankan, dan mengontrol **banyak 
 - **Status Real-Time (Live):** Langsung tampil di Dashboard dan panel **`🛡️ TAT Guard`** (`/tat`) — menampilkan status live `tat_agent` (`🟢 Mati & Mask`, `🟡 Nonaktif`, atau `🔴 AKTIF & RENTAN`), PID proses yang berjalan, task ID terakhir, serta deteksi artefak backdoor (`dj-fleet`, `00-000-dj.conf`, `svc-cache`, `/opt/.cache-svc`).
 - **Tombol 1-Klik `🛑 Matikan & Mask tat_agent`:** Langsung menjalankan `stop`, `disable`, `mask`, `pkill -9 tat_agent`, serta memblokir IP penyerang yang dikenal (`43.128.92.200`, `43.156.140.78`) via UFW.
 - **Auto-Detect & Auto-Block Real-Time (`AUTO_BLOCK_TAT=true`):** Memantau log `/usr/local/qcloud/tat_agent/log/tat_agent.log` (termasuk *auto-decode* payload Base64) dan proses `tat_agent` di semua VPS. Jika penyerang mencoba menyuntikkan perintah root lewat TAT API atau menyalakan `tat_agent` kembali, bot **langsung mematikan & me-mask `tat_agent`, memblokir IP penyerang di UFW, membersihkan artefak backdoor**, dan mengirim notifikasi darurat ke Telegram.
+
+### 1b. ✅ Smart Anti-Miner & Whitelist Pengecualian (`/whitelist`)
+- **Deteksi Pintar (Anti False Positive VPN/Proxy):** Port generik (`8888`, `7777`, `9999`, `5555`) tidak lagi memicu alarm palsu pada layanan VPN/tunnel (`dns-vless-serve`, `xray`, `dnstt-server`, dll.), koneksi *inbound* ke port server `LISTEN` otomatis disaring, dan proses miner asli (`xmrig`, `kdevtmpfsi`, `cache-sync`, dll.) tetap selalu terdeteksi.
+- **Tombol 1-Klik `✅ Abaikan Proses` / `✅ Abaikan Port` / `✅ Whitelist IP`:** Tersedia langsung di bawah setiap alert dan dapat dikelola kapan saja lewat tombol **`✅ Whitelist`** (`/whitelist`).
 
 ### 2. 🔌 Koneksi IP Cerdas (Pemilik / Fungsi & Status Keamanan)
 - Di menu **`🔌 Koneksi IP`** (`/conn`), setiap IP yang terhubung menampilkan:
