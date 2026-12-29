@@ -13,6 +13,7 @@ NODES_FILE="${INSTALL_DIR}/vps_nodes.enc"
 LOG_FILE="/var/log/vps-guard-update.log"
 SSH_HARDEN_CONF="/etc/ssh/sshd_config.d/00-00-vpsguard.conf"
 SSH_ALERT_HOOK="/etc/profile.d/ssh-alert.sh"
+SSH_ALERT_ENV="/etc/vps-guard-ssh-alert.env"
 
 AUTO_YES=0
 PURGE_DEPS_MODE="auto"  # auto | all | keep
@@ -55,7 +56,7 @@ run_cmd() {
 }
 
 echo "============================================================"
-echo "  🗑️  UNINSTALL BERSIH VPS GUARD BOT (v6.5)"
+echo "  🗑️  UNINSTALL BERSIH VPS GUARD BOT (v6.5.1)"
 echo "============================================================"
 echo "Item yang akan dihapus secara bersih:"
 echo "  1. Service & Timer Systemd : vps-guard, vps-security-guard.{service,timer}, vps-guard-updater-*"
@@ -159,6 +160,10 @@ echo "=== [3/7] Menghapus hook Login SSH & config hardening buatan bot ==="
 if [ -f "$SSH_ALERT_HOOK" ]; then
     run_cmd rm -f "$SSH_ALERT_HOOK"
     echo "  ✅ Dihapus: ${SSH_ALERT_HOOK}"
+fi
+if [ -f "$SSH_ALERT_ENV" ]; then
+    run_cmd rm -f "$SSH_ALERT_ENV"
+    echo "  ✅ Dihapus: ${SSH_ALERT_ENV}"
 fi
 
 if [ -f "$SSH_HARDEN_CONF" ]; then
@@ -279,7 +284,7 @@ if [ "$HAS_REMOTE_NODES" -eq 1 ]; then
     echo ""
     echo "ℹ️  Catatan VPS Remote: Jika Anda sebelumnya memasang SSH Login Alert pada VPS remote (mis. SD DO),"
     echo "   hapus hook-nya di masing-masing VPS remote dengan perintah:"
-    echo "   sudo rm -f /etc/profile.d/ssh-alert.sh"
+    echo "   sudo rm -f /etc/profile.d/ssh-alert.sh /etc/vps-guard-ssh-alert.env"
 fi
 
 exit 0

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Modern Telegram UI Helpers for VPS Guard Bot v6.5.
+Modern Telegram UI Helpers for VPS Guard Bot v6.5.1.
 Provides sleek cards, visual progress bars, status badges, and clean inline keyboards.
 """
 

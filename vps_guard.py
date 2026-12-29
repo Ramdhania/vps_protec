@@ -36,7 +36,7 @@ import threading
 import subprocess
 from datetime import datetime
 
-BOT_VERSION = "v6.5"
+BOT_VERSION = "v6.5.1"
 
 # =============================================================================
 # ENV LOADER & PBKDF2 PASSWORD HASHING (Tanpa dependency pihak ketiga)
@@ -789,7 +789,7 @@ def safe_send(text: str, reply_markup=None):
         # Fallback plain-text agar pesan tidak pernah hilang diam-diam bila HTML ditolak Telegram
         try:
             plain = _strip_html_tags(text)[:4000]
-            return bot.send_message(ADMIN_CHAT_ID, plain, reply_markup=reply_markup, parse_mode=None)
+            return bot.send_message(ADMIN_CHAT_ID, plain, reply_markup=reply_markup, parse_mode="")
         except Exception as e2:
             logger.error(f"Gagal mengirim pesan Telegram (Plain): {e2}")
             _send_raw_telegram_alert(f"⚠️ Gagal kirim pesan bot: {e}\n\n{_strip_html_tags(text)[:1500]}")
@@ -1825,14 +1825,17 @@ def trigger_self_update(chat_id: int):
 
     try:
         log_fh = open(log_path, "ab")
-        subprocess.Popen(
-            ["nohup", "/bin/bash", update_script, "--notify"],
-            stdin=subprocess.DEVNULL,
-            stdout=log_fh,
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
-            close_fds=True,
-        )
+        try:
+            subprocess.Popen(
+                ["nohup", "/bin/bash", update_script, "--notify"],
+                stdin=subprocess.DEVNULL,
+                stdout=log_fh,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+                close_fds=True,
+            )
+        finally:
+            log_fh.close()
     except Exception as e:
         report_process_error("Menjalankan update.sh", e, cooldown_sec=0)
 
@@ -2015,7 +2018,7 @@ def execute_terminal_command(chat_id: int, raw_cmd: str):
             )
             bio = io.BytesIO(output.encode("utf-8", errors="replace"))
             bio.name = f"terminal_{nid}_{int(time.time())}.txt"
-            bot.send_document(chat_id, bio, caption=f"📄 Output lengkap [{node['name']}]: {cmd[:60]}")
+            bot.send_document(chat_id, bio, caption=f"📄 Output lengkap [{esc(node['name'][:60])}]: {esc(cmd[:60])}")
         else:
             render_screen(
                 chat_id,

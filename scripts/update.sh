@@ -33,20 +33,30 @@ echo "=================================================="
 echo "[$(date '+%Y-%m-%d %H:%M:%S')] Memulai update VPS Guard Bot..."
 echo "=================================================="
 
+html_esc() {
+    printf '%s' "$1" | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g'
+}
+
 send_tg() {
     local msg="$1"
     if [ "$NOTIFY" -eq 1 ] && [ -r "$ENV_FILE" ] && command -v curl >/dev/null 2>&1; then
-        local tok cid
+        local tok cid safe_tok
         tok=$( { grep -E '^BOT_TOKEN=' "$ENV_FILE" 2>/dev/null || true; } | tail -n 1 | cut -d'=' -f2- | tr -d "\"'\r\n")
         cid=$( { grep -E '^ADMIN_CHAT_ID=' "$ENV_FILE" 2>/dev/null || true; } | tail -n 1 | cut -d'=' -f2- | tr -d "\"'\r\n")
         if [ -n "$tok" ] && [ -n "$cid" ]; then
-            curl -s --max-time 8 -X POST "https://api.telegram.org/bot${tok}/sendMessage" \
-                -d chat_id="${cid}" \
-                --data-urlencode "text=${msg}" \
-                -d parse_mode="HTML" >/dev/null 2>&1 || \
-            curl -s --max-time 8 -X POST "https://api.telegram.org/bot${tok}/sendMessage" \
-                -d chat_id="${cid}" \
-                --data-urlencode "text=${msg}" >/dev/null 2>&1 || true
+            safe_tok=$(printf '%s' "$tok" | tr -d '\r\n"\\')
+            if ! printf 'url = "https://api.telegram.org/bot%s/sendMessage"\n' "$safe_tok" | \
+                curl -sf --max-time 8 -K - -X POST \
+                    -d chat_id="${cid}" \
+                    --data-urlencode "text=${msg}" \
+                    -d parse_mode="HTML" >/dev/null 2>&1; then
+                local plain
+                plain=$(printf '%s' "$msg" | sed -E 's/<[^>]+>//g')
+                printf 'url = "https://api.telegram.org/bot%s/sendMessage"\n' "$safe_tok" | \
+                    curl -s --max-time 8 -K - -X POST \
+                        -d chat_id="${cid}" \
+                        --data-urlencode "text=${plain}" >/dev/null 2>&1 || true
+            fi
         fi
     fi
 }
@@ -65,16 +75,19 @@ CURRENT_STAGE="Inisialisasi"
 
 on_error() {
     local rc=$?
-    rm -rf "$TMP_DIR" 2>/dev/null || true
-    local sname tail_log msg
+    sleep 0.1
+    rm -rf "$TMP_DIR" "${INSTALL_DIR}"/*.vgnew 2>/dev/null || true
+    local sname safe_sname safe_stage tail_log msg
     sname=$(get_server_name)
+    safe_sname=$(html_esc "$sname")
+    safe_stage=$(html_esc "$CURRENT_STAGE")
     tail_log=""
     if [ -r "$LOG_FILE" ]; then
         tail_log=$(tail -n 12 "$LOG_FILE" 2>/dev/null | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g' | head -c 1000 || true)
     fi
-    msg="❌ <b>[${sname}] UPDATE BOT GAGAL</b>
+    msg="❌ <b>[${safe_sname}] UPDATE BOT GAGAL</b>
 <code>━━━━━━━━━━━━━━━━━━━━</code>
-• <b>Tahap Gagal:</b> <code>${CURRENT_STAGE}</code>
+• <b>Tahap Gagal:</b> <code>${safe_stage}</code>
 • <b>Exit Code:</b> <code>${rc}</code>
 • <b>Log VPS:</b> <code>tail -n 30 ${LOG_FILE}</code>"
     if [ -n "$tail_log" ]; then
@@ -144,7 +157,7 @@ if [ -z "$SRC_DIR" ] || [ ! -f "${SRC_DIR}/vps_guard.py" ]; then
     exit 1
 fi
 
-NEW_VER=$(grep -E '^BOT_VERSION\s*=' "${SRC_DIR}/vps_guard.py" | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/' || true)
+NEW_VER=$( { grep -E '^BOT_VERSION[[:space:]]*=' "${SRC_DIR}/vps_guard.py" 2>/dev/null || true; } | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/' || true)
 [ -z "$NEW_VER" ] && NEW_VER="unknown"
 echo "ℹ️  Source terdeteksi: ${SRC_DIR} (Versi: ${NEW_VER})"
 
@@ -245,9 +258,10 @@ if ! systemctl is-active --quiet vps-guard; then
     echo "[ERROR] Service vps-guard GAGAL menyala setelah restart!"
     JLOG=$(journalctl -u vps-guard -n 20 --no-pager 2>/dev/null || true)
     echo "$JLOG"
-    sname=$(get_server_name)
+    sname=$(html_esc "$(get_server_name)")
+    safe_ver=$(html_esc "$NEW_VER")
     JLOG_ESC=$(printf '%s' "$JLOG" | tail -n 12 | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g' | head -c 1200)
-    send_tg "❌ <b>[${sname}] BOT GAGAL MENYALA SETELAH UPDATE (${NEW_VER})</b>
+    send_tg "❌ <b>[${sname}] BOT GAGAL MENYALA SETELAH UPDATE (${safe_ver})</b>
 <code>━━━━━━━━━━━━━━━━━━━━</code>
 • <b>Status Service:</b> <code>$(systemctl is-active vps-guard 2>/dev/null || echo failed)</code>
 • <b>Penyebab (journalctl):</b>

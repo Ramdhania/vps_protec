@@ -163,8 +163,9 @@ PYEOF
 fi
 
 echo "=== [4/6] Memasang notifikasi login SSH ==="
-cp "${SRC_DIR}/scripts/ssh-alert.sh" /etc/profile.d/ssh-alert.sh
-chmod 755 /etc/profile.d/ssh-alert.sh
+cp "${SRC_DIR}/scripts/ssh-alert.sh" /etc/profile.d/ssh-alert.sh.vgnew
+chmod 755 /etc/profile.d/ssh-alert.sh.vgnew
+mv -f /etc/profile.d/ssh-alert.sh.vgnew /etc/profile.d/ssh-alert.sh
 
 echo "=== [5/6] Memasang systemd service & timer security-guard (tiap 5 menit) ==="
 cp "${SRC_DIR}/systemd/vps-guard.service" /etc/systemd/system/vps-guard.service
@@ -181,7 +182,7 @@ systemctl enable vps-guard
 systemctl restart vps-guard
 
 echo ""
-echo "✅ Instalasi / Upgrade VPS Guard Bot v6.5 selesai!"
+echo "✅ Instalasi / Upgrade VPS Guard Bot v6.5.1 selesai!"
 echo "Cek status bot     : systemctl status vps-guard"
 echo "Cek timer 5 menit  : systemctl list-timers vps-security-guard.timer"
 echo "Cek log bot        : journalctl -u vps-guard -f"

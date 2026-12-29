@@ -1,4 +1,4 @@
-# 🛡️ VPS Guard Telegram Bot v6.5 — Ultimate Multi-VPS Security Suite
+# 🛡️ VPS Guard Telegram Bot v6.5.1 — Ultimate Multi-VPS Security Suite
 
 Bot Telegram modern untuk memantau, mengamankan, dan mengontrol **banyak VPS Linux sekaligus hanya dari 1 bot Telegram**. Dirancang khusus sebagai benteng pertahanan berlapis terhadap pembobolan SSH, eksekusi jarak jauh *cloud agent* (`tat_agent` / `cloud-init`), *crypto miner* siluman, modifikasi *persistence* (`cron`/`systemd`/`sshd_config`), pemadaman paksa firewall/Fail2Ban, lonjakan traffic/DDoS, hingga *lockdown* darurat 1-klik.
 
@@ -70,7 +70,7 @@ Bot Telegram modern untuk memantau, mengamankan, dan mengontrol **banyak VPS Lin
 - **Penjelasan:**
   - Memeriksa berkala status **UFW Firewall**, **Fail2Ban**, dan konfigurasi **`sshd -T` (`PasswordAuthentication`)** di semua VPS.
   - **`AUTO_HEAL_WATCHDOG` (Toggle ON/OFF):** Jika UFW tiba-tiba *inactive* atau Fail2Ban mati/di-mask, bot otomatis mengizinkan port SSH aktif lalu mengaktifkan kembali UFW serta me-unmask & me-restart Fail2Ban.
-  - **Mute Notif `SSH PasswordAuthentication: YES` Per-VPS (`v6.5`):** Di bawah pesan alert Watchdog (maupun di menu **`🛡️ Watchdog`**), tersedia tombol **`🔕 Matikan Notif SSH PW (VPS Ini)`** untuk membisukan khusus peringatan `PasswordAuthentication: YES` pada VPS tersebut saja (VPS lain tetap aktif, dan alert UFW/Fail2Ban pada VPS itu tetap aktif).
+  - **Mute Notif `SSH PasswordAuthentication: YES` Per-VPS (`v6.5.1`):** Di bawah pesan alert Watchdog (maupun di menu **`🛡️ Watchdog`**), tersedia tombol **`🔕 Matikan Notif SSH PW (VPS Ini)`** untuk membisukan khusus peringatan `PasswordAuthentication: YES` pada VPS tersebut saja (VPS lain tetap aktif, dan alert UFW/Fail2Ban pada VPS itu tetap aktif).
 - **`AUTO_HARDEN_SSH_KEYONLY` (Toggle ON/OFF) + Tombol 1-Klik `🔒 Matikan Password SSH`:** Mematikan `PasswordAuthentication` menjadi `no` (hanya jika `authorized_keys` memiliki minimal 1 key valid) disertai validasi `sshd -t` sebelum reload.
 
 ### 🔍 1.8 Audit Persistence Lengkap (8 Target SHA-256) (`/audit`)
@@ -121,7 +121,7 @@ Bot Telegram modern untuk memantau, mengamankan, dan mengontrol **banyak VPS Lin
 - **Auto-Update Bot (`/update`):** Toggle **ON/OFF** bebas Anda atur (`AUTO_UPDATE_BOT`). Saat ON, bot otomatis mengecek commit baru di GitHub secara berkala dan hanya melakukan update + restart jika ada pembaruan baru, tanpa menimpa `.env`, vault VPS, maupun whitelist. Tersedia juga tombol update manual dan perintah terminal `sudo vps-guard-update`.
 - **Backup & Auto-Backup Terenkripsi (`/backup`):** Membungkus seluruh konfigurasi bot, vault VPS, whitelist, baseline audit/port, dan aturan UFW ke file terenkripsi **Fernet** (`.vgbackup`) + **Recovery Key** tersembunyi (*spoiler*). Dilengkapi **toggle ON/OFF** serta pengaturan jadwal fleksibel **setiap berapa jam maupun hari** (hanya bisa diset saat ON; jika ON tetapi jadwal belum diset, maka otomatis dianggap OFF).
 
-### 🚨 1.15b Notifikasi Error Otomatis untuk Semua Proses (`v6.5`)
+### 🚨 1.15b Notifikasi Error Otomatis untuk Semua Proses (`v6.5.1`)
 - **Fungsi:** Mencegah bot diam/"bengong" tanpa penjelasan saat ada proses yang gagal.
 - **Penjelasan:** Setiap perintah, tombol, input, background monitor, proses `vps-guard-update` / `/update`, hingga crash startup dibungkus pelapor error otomatis yang mengirim kartu **`❌ [Nama VPS] PROSES GAGAL`** lengkap dengan nama proses, tipe error, penyebab, dan cuplikan detail log/trace langsung ke Telegram (dilengkapi fallback *plain-text* jika HTML ditolak Telegram). `update.sh` juga memverifikasi status aktif `vps-guard` 3 detik setelah restart.
 
@@ -178,7 +178,7 @@ Installer otomatis memasang `fail2ban`, `ufw`, `unattended-upgrades`, `vps-secur
 2. **`ADMIN_CHAT_ID`** dari `@userinfobot`
 3. **Password Bot Terminal** (minimal 6 karakter — ketikan disembunyikan; kosongkan jika ingin menonaktifkan terminal)
 
-**Verifikasi:** Jalankan `sudo systemctl status vps-guard` dan `sudo systemctl list-timers vps-security-guard.timer`. Jika aktif, Dashboard **`v6.5`** langsung masuk di Telegram Anda.
+**Verifikasi:** Jalankan `sudo systemctl status vps-guard` dan `sudo systemctl list-timers vps-security-guard.timer`. Jika aktif, Dashboard **`v6.5.1`** langsung masuk di Telegram Anda.
 
 ---
 
@@ -239,7 +239,7 @@ sudo tail -n 30 /var/log/vps-guard-update.log
 # Lihat log error bot bila bot tidak merespons
 sudo journalctl -u vps-guard -n 30 --no-pager
 ```
-**Tanda update berhasil:** Muncul baris `Update VPS Guard Bot selesai! Versi: v6.5 | Status: active (running)` di terminal, `vps-guard` berstatus `active (running)`, dan Dashboard Telegram menampilkan **`🛡️ VPS GUARD PRO • v6.5`**.
+**Tanda update berhasil:** Muncul baris `Update VPS Guard Bot selesai! Versi: v6.5.1 | Status: active (running)` di terminal, `vps-guard` berstatus `active (running)`, dan Dashboard Telegram menampilkan **`🛡️ VPS GUARD PRO • v6.5.1`**.
 
 ---
 
@@ -388,7 +388,7 @@ Perintah **`vps-guard-uninstall`** (`scripts/uninstall.sh`) dipasang otomatis ol
 
 | Perintah Terminal | Fungsi & Kapan Digunakan |
 | :--- | :--- |
-| **`sudo vps-guard-uninstall`** | **Uninstall bersih interaktif (disarankan).** Menampilkan daftar 7 komponen yang akan dihapus dan meminta konfirmasi (`HAPUS` atau `y`) sebelum mengeksekusi. Secara default otomatis menghapus paket APT tambahan yang tercatat di `/opt/vps-guard/.installed_apt_pkgs` (baru terpasang saat `install.sh`). Jika bot dulu diinstall sebelum `v6.5` (tanpa catatan paket), script akan menanyakan apakah `fail2ban` & `unattended-upgrades` ingin ikut dihapus. |
+| **`sudo vps-guard-uninstall`** | **Uninstall bersih interaktif (disarankan).** Menampilkan daftar 7 komponen yang akan dihapus dan meminta konfirmasi (`HAPUS` atau `y`) sebelum mengeksekusi. Secara default otomatis menghapus paket APT tambahan yang tercatat di `/opt/vps-guard/.installed_apt_pkgs` (baru terpasang saat `install.sh`). Jika bot dulu diinstall sebelum `v6.5.1` (tanpa catatan paket), script akan menanyakan apakah `fail2ban` & `unattended-upgrades` ingin ikut dihapus. |
 | **`sudo vps-guard-uninstall -y`**<br>*(atau `--yes`)* | **Uninstall bersih tanpa prompt konfirmasi.** Langsung menjalankan seluruh tahap penghapusan otomatis (cocok untuk otomasi/script). Tetap menghapus hanya paket APT yang tercatat di `.installed_apt_pkgs` dan tidak menyentuh paket inti OS. |
 | **`sudo vps-guard-uninstall --purge-deps`** | **Uninstall bersih + paksa hapus paket dependensi opsional.** Menghapus seluruh file bot, paket yang tercatat di `.installed_apt_pkgs`, **ditambah** memaksa `apt-get purge` pada `fail2ban`, `unattended-upgrades`, `python3-venv`, dan `python3-pip` (beserta sisa direktori `/etc/fail2ban`, `/var/lib/fail2ban`, dan `/var/log/fail2ban.log*`). Cocok bila Anda ingin mengembalikan VPS sebersih mungkin meski paket tersebut terpasang sebelum `install.sh` atau tidak tercatat. |
 | **`sudo vps-guard-uninstall --keep-deps`** | **Hanya hapus bot, pertahankan semua paket APT.** Menghapus seluruh file bot, `venv`, service, timer, symlink, hook SSH, config hardening bot, dan log, tetapi **membiarkan semua paket APT** (`fail2ban`, `unattended-upgrades`, `python3-venv`, `python3-pip`, dll.) tetap terpasang dan berjalan. Cocok bila Anda tetap ingin memakai Fail2Ban atau `unattended-upgrades` tanpa bot Telegram. |
@@ -430,13 +430,13 @@ Meski Anda menjalankan `--purge-deps` atau paket tersebut tercatat di `.installe
 
 ```bash
 # Hapus notifikasi Login SSH dari VPS remote
-sudo rm -f /etc/profile.d/ssh-alert.sh
+sudo rm -f /etc/profile.d/ssh-alert.sh /etc/vps-guard-ssh-alert.env
 
 # Opsional: hapus file hardening SSH buatan bot (hanya jika ingin mengembalikan default SSH)
 sudo rm -f /etc/ssh/sshd_config.d/00-00-vpsguard.conf && sudo sshd -t && sudo systemctl reload ssh
 ```
 
-#### Uninstall Manual (Cadangan Jika Bot Diinstall Sebelum `v6.5` / `vps-guard-uninstall` Tidak Ada)
+#### Uninstall Manual (Cadangan Jika Bot Diinstall Sebelum `v6.5.1` / `vps-guard-uninstall` Tidak Ada)
 Jika perintah `vps-guard-uninstall` belum terpasang di VPS Anda, jalankan blok perintah berikut untuk pembersihan manual yang setara:
 
 ```bash
@@ -471,4 +471,5 @@ ps -ef | grep -E "vps_guard\.py|security-guard\.sh" | grep -v grep || echo "Tida
 | **Bot tidak merespons atau muncul `409 Conflict`** | Pastikan bot hanya berjalan di **1 VPS utama** (VPS lain ditambahkan lewat `➕ Tambah VPS Baru`) dan cek `sudo journalctl -u vps-guard -n 50`. |
 | **Gagal Panic Mode / Ban IP di VPS remote** | Pastikan paket `ufw` terpasang di VPS remote (`apt install -y ufw`) dan koneksi SSH memakai user `root`. |
 | **Update via bot berhenti di `⏳ Proses update dimulai...` atau gagal** | Cek log di VPS dengan `sudo tail -n 30 /var/log/vps-guard-update.log` dan `sudo journalctl -u vps-guard -n 30 --no-pager`. Bila berasal dari versi lama (`< v6.1.1`), jalankan perintah **Upgrade Bersih 1 Perintah** di Bagian 5 (Opsi D). |
-| **Perintah `sudo vps-guard-uninstall` tidak ditemukan (`command not found`)** | VPS masih memakai instalasi sebelum `v6.5`. Jalankan `sudo vps-guard-update` terlebih dahulu untuk memasang perintahnya, atau gunakan blok **Uninstall Manual** di Bagian 11. |
+| **Muncul `[1]+ Done ( ENV_FILE="/opt/vps-guard/.env"; ... )` di terminal setelah SSH login** | Itu bukan error `vps-guard-update`, melainkan notifikasi *job control* Bash dari hook `/etc/profile.d/ssh-alert.sh` versi lama. Sudah diperbaiki di `v6.5.1` (double-subshell tanpa job table + token remote dipindah ke `/etc/vps-guard-ssh-alert.env` `chmod 600`). Setelah update ke `v6.5.1`, logout & login SSH ulang maka pesan `[1]+ Done` tidak akan muncul lagi (untuk VPS remote, klik ulang **`🔔 Pasang SSH Alert`**). |
+| **Perintah `sudo vps-guard-uninstall` tidak ditemukan (`command not found`)** | VPS masih memakai instalasi sebelum `v6.5.1`. Jalankan `sudo vps-guard-update` terlebih dahulu untuk memasang perintahnya, atau gunakan blok **Uninstall Manual** di Bagian 11. |

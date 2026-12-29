@@ -471,8 +471,12 @@ TAT_CLEAN_ARTIFACTS_SCRIPT = """
 cleaned=""
 if [ -f /root/.ssh/authorized_keys ] && grep -qi 'dj-fleet' /root/.ssh/authorized_keys 2>/dev/null; then
     chattr -ia /root/.ssh/authorized_keys 2>/dev/null || true
-    grep -vi 'dj-fleet' /root/.ssh/authorized_keys > /root/.ssh/authorized_keys.tmp && mv /root/.ssh/authorized_keys.tmp /root/.ssh/authorized_keys
-    chmod 600 /root/.ssh/authorized_keys
+    if { grep -vi 'dj-fleet' /root/.ssh/authorized_keys > /root/.ssh/authorized_keys.vgtmp || [ $? -eq 1 ]; }; then
+        mv -f /root/.ssh/authorized_keys.vgtmp /root/.ssh/authorized_keys
+        chmod 600 /root/.ssh/authorized_keys
+    else
+        rm -f /root/.ssh/authorized_keys.vgtmp
+    fi
     cleaned="${cleaned}dj-fleet-key,"
 fi
 if [ -f /etc/ssh/sshd_config.d/00-000-dj.conf ]; then
@@ -556,8 +560,12 @@ done
 # 2. Hapus backdoor TAT / dj-fleet / svc-cache
 if [ -f /root/.ssh/authorized_keys ] && grep -qi 'dj-fleet' /root/.ssh/authorized_keys 2>/dev/null; then
     chattr -ia /root/.ssh/authorized_keys 2>/dev/null || true
-    grep -vi 'dj-fleet' /root/.ssh/authorized_keys > /root/.ssh/authorized_keys.tmp && mv /root/.ssh/authorized_keys.tmp /root/.ssh/authorized_keys
-    chmod 600 /root/.ssh/authorized_keys
+    if { grep -vi 'dj-fleet' /root/.ssh/authorized_keys > /root/.ssh/authorized_keys.vgtmp || [ $? -eq 1 ]; }; then
+        mv -f /root/.ssh/authorized_keys.vgtmp /root/.ssh/authorized_keys
+        chmod 600 /root/.ssh/authorized_keys
+    else
+        rm -f /root/.ssh/authorized_keys.vgtmp
+    fi
     echo "ACT|Hapus SSH key backdoor dj-fleet"
 fi
 if [ -f /etc/ssh/sshd_config.d/00-000-dj.conf ]; then
@@ -608,7 +616,7 @@ CRON_BAD_RE='((curl|wget)[^|]*\|[[:space:]]*(sh|bash)|xmrig|kdevtmpfsi|kinsing|c
 if command -v crontab >/dev/null 2>&1; then
     cur_cron=$(crontab -l 2>/dev/null || true)
     if [ -n "$cur_cron" ] && printf '%s\n' "$cur_cron" | grep -Eqi "$CRON_BAD_RE"; then
-        printf '%s\n' "$cur_cron" | grep -Evi "$CRON_BAD_RE" | crontab - 2>/dev/null || true
+        { printf '%s\n' "$cur_cron" | grep -Evi "$CRON_BAD_RE" || true; } | crontab - 2>/dev/null || true
         echo "ACT|Hapus baris cron jahat dari root crontab"
     fi
 fi
@@ -616,8 +624,16 @@ for cf in /etc/crontab /etc/cron.d/*; do
     [ -f "$cf" ] || continue
     if grep -Eqi "$CRON_BAD_RE" "$cf" 2>/dev/null; then
         chattr -ia "$cf" 2>/dev/null || true
-        grep -Evi "$CRON_BAD_RE" "$cf" > "${cf}.vgtmp" && mv "${cf}.vgtmp" "$cf"
-        echo "ACT|Bersihkan cron jahat di ${cf}"
+        if { grep -Evi "$CRON_BAD_RE" "$cf" > "${cf}.vgtmp" || [ $? -eq 1 ]; }; then
+            if [ -s "${cf}.vgtmp" ] || [ "$cf" = "/etc/crontab" ]; then
+                mv -f "${cf}.vgtmp" "$cf"
+            else
+                rm -f "$cf" "${cf}.vgtmp"
+            fi
+            echo "ACT|Bersihkan cron jahat di ${cf}"
+        else
+            rm -f "${cf}.vgtmp"
+        fi
     fi
 done
 """
@@ -2038,7 +2054,7 @@ class MultiVPSManager:
     def reboot_node(self, node: dict) -> tuple[bool, str]:
         try:
             if node["type"] == "local":
-                subprocess.Popen(["reboot"])
+                subprocess.Popen(["reboot"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
                 return True, "Perintah reboot dikirim ke server lokal."
             self.run_cmd(node, "nohup sh -c 'sleep 1 && reboot' >/dev/null 2>&1 &", timeout=8)
             return True, f"Perintah reboot dikirim ke <b>{_esc(node['name'])}</b>."
@@ -2050,38 +2066,79 @@ class MultiVPSManager:
             return True, "Hook SSH Alert lokal sudah terpasang via install.sh."
 
         safe_label = re.sub(r"[^A-Za-z0-9 ._\-()]", "", node["name"]).strip() or "Remote-VPS"
-        safe_host = re.sub(r"[^A-Za-z0-9.:\-]", "", str(node.get("host", ""))).strip()
-        hook_lines = [
-            "#!/bin/bash",
-            'if [ -n "$SSH_CLIENT" ] && command -v curl >/dev/null 2>&1; then',
-            '    IP=$(echo "$SSH_CLIENT" | awk \'{print $1}\')',
-            "    HOST=$(hostname)",
-            "    USER_LOGIN=$(whoami)",
-            '    TIME_NOW=$(date "+%Y-%m-%d %H:%M:%S")',
-            f'    MSG="🔐 <b>[{_esc(safe_label)}] LOGIN SSH TERDETEKSI</b>',
-            "<code>━━━━━━━━━━━━━━━━━━━━</code>",
-            f"• <b>VPS:</b> <code>{_esc(safe_label)}</code> (<code>{_esc(safe_host)}</code>)",
-            "• <b>Hostname:</b> <code>${HOST}</code>",
-            "• <b>User:</b> <code>${USER_LOGIN}</code>",
-            "• <b>IP Login:</b> <code>${IP}</code>",
-            '• <b>Waktu:</b> <code>${TIME_NOW}</code>"',
-            f'    curl -s --max-time 5 -X POST "https://api.telegram.org/bot{bot_token}/sendMessage" \\',
-            f'        -d chat_id="{admin_chat_id}" \\',
-            '        --data-urlencode "text=${MSG}" \\',
-            '        -d parse_mode="HTML" > /dev/null 2>&1 &',
-            "fi",
-        ]
-        hook_script = "\n".join(hook_lines)
+        safe_host = re.sub(r"[^A-Za-z0-9.:\-]", "", str(node.get("host", ""))).strip() or "remote"
+        safe_tok = re.sub(r"[\r\n\"'\\]", "", str(bot_token or "")).strip()
+        safe_cid = re.sub(r"[^0-9\-]", "", str(admin_chat_id or "")).strip()
+        if not safe_tok or not safe_cid:
+            return False, "BOT_TOKEN atau ADMIN_CHAT_ID tidak valid."
+
+        env_content = (
+            f"BOT_TOKEN={safe_tok}\n"
+            f"ADMIN_CHAT_ID={safe_cid}\n"
+            f"VPS_LABEL={safe_label}\n"
+            f"VPS_HOST={safe_host}\n"
+        )
+        hook_script = r"""#!/bin/bash
+# Dipasang oleh VPS Guard Bot — kredensial disimpan terpisah di /etc/vps-guard-ssh-alert.env (chmod 600)
+# Memakai double-subshell agar tidak memunculkan `[1]+ Done ...` di terminal interaktif.
+if [ -n "${SSH_CLIENT:-${SSH_CONNECTION:-}}" ] && [ -r "/etc/vps-guard-ssh-alert.env" ] && command -v curl >/dev/null 2>&1; then
+    ( (
+        ENV_FILE="/etc/vps-guard-ssh-alert.env"
+        html_esc() {
+            printf '%s' "$1" | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g'
+        }
+        BOT_TOKEN=$( { grep -E '^BOT_TOKEN=' "$ENV_FILE" 2>/dev/null || true; } | tail -n 1 | cut -d'=' -f2- | tr -d "\"'\r\n")
+        ADMIN_CHAT_ID=$( { grep -E '^ADMIN_CHAT_ID=' "$ENV_FILE" 2>/dev/null || true; } | tail -n 1 | cut -d'=' -f2- | tr -d "\"'\r\n")
+        VPS_LABEL=$( { grep -E '^VPS_LABEL=' "$ENV_FILE" 2>/dev/null || true; } | tail -n 1 | cut -d'=' -f2- | tr -d "\"'\r\n")
+        VPS_HOST=$( { grep -E '^VPS_HOST=' "$ENV_FILE" 2>/dev/null || true; } | tail -n 1 | cut -d'=' -f2- | tr -d "\"'\r\n")
+        if [ -n "$BOT_TOKEN" ] && [ -n "$ADMIN_CHAT_ID" ]; then
+            SSH_RAW="${SSH_CLIENT:-${SSH_CONNECTION:-}}"
+            IP=$(printf '%s' "$SSH_RAW" | awk '{print $1}')
+            [ -z "$IP" ] && IP="unknown"
+            HOST=$(hostname 2>/dev/null || echo "unknown")
+            USER_LOGIN=$(whoami 2>/dev/null || echo "unknown")
+            TIME_NOW=$(date "+%Y-%m-%d %H:%M:%S")
+            SAFE_LBL=$(html_esc "${VPS_LABEL:-$HOST}")
+            SAFE_HST=$(html_esc "${VPS_HOST:-remote}")
+            SAFE_HOST=$(html_esc "$HOST")
+            SAFE_USER=$(html_esc "$USER_LOGIN")
+            SAFE_IP=$(html_esc "$IP")
+            SAFE_TOK=$(printf '%s' "$BOT_TOKEN" | tr -d '\r\n"\\')
+            MSG="🔐 <b>[${SAFE_LBL}] LOGIN SSH TERDETEKSI</b>
+<code>━━━━━━━━━━━━━━━━━━━━</code>
+• <b>VPS:</b> <code>${SAFE_LBL}</code> (<code>${SAFE_HST}</code>)
+• <b>Hostname:</b> <code>${SAFE_HOST}</code>
+• <b>User:</b> <code>${SAFE_USER}</code>
+• <b>IP Login:</b> <code>${SAFE_IP}</code>
+• <b>Waktu:</b> <code>${TIME_NOW}</code>"
+            printf 'url = "https://api.telegram.org/bot%s/sendMessage"\n' "$SAFE_TOK" | \
+                curl -sf --max-time 5 -K - -X POST \
+                    -d chat_id="${ADMIN_CHAT_ID}" \
+                    --data-urlencode "text=${MSG}" \
+                    -d parse_mode="HTML" >/dev/null 2>&1 || \
+            printf 'url = "https://api.telegram.org/bot%s/sendMessage"\n' "$SAFE_TOK" | \
+                curl -s --max-time 5 -K - -X POST \
+                    -d chat_id="${ADMIN_CHAT_ID}" \
+                    --data-urlencode "text=LOGIN SSH TERDETEKSI [${VPS_LABEL:-$HOST}] | User: ${USER_LOGIN} | IP: ${IP} | Waktu: ${TIME_NOW}" >/dev/null 2>&1 || true
+        fi
+        exit 0
+    ) </dev/null >/dev/null 2>&1 & )
+fi
+"""
         cmd = (
-            "mkdir -p /etc/profile.d && "
-            "cat <<'SSHHOOKEOF' > /etc/profile.d/ssh-alert.sh\n"
+            "umask 077 && cat <<'SSHENVEOF' > /etc/vps-guard-ssh-alert.env.vgnew\n"
+            + env_content
+            + "SSHENVEOF\n"
+            "chmod 600 /etc/vps-guard-ssh-alert.env.vgnew && mv -f /etc/vps-guard-ssh-alert.env.vgnew /etc/vps-guard-ssh-alert.env && "
+            "umask 022 && mkdir -p /etc/profile.d && cat <<'SSHHOOKEOF' > /etc/profile.d/ssh-alert.sh.vgnew\n"
             + hook_script
-            + "\nSSHHOOKEOF\nchmod 755 /etc/profile.d/ssh-alert.sh"
+            + "SSHHOOKEOF\n"
+            "chmod 755 /etc/profile.d/ssh-alert.sh.vgnew && mv -f /etc/profile.d/ssh-alert.sh.vgnew /etc/profile.d/ssh-alert.sh"
         )
         try:
             rc, out = self.run_cmd(node, cmd, timeout=12)
             if rc == 0:
-                return True, f"Notifikasi Login SSH berhasil dipasang di <b>{_esc(node['name'])}</b>."
+                return True, f"Notifikasi Login SSH aman dipasang di <b>{_esc(node['name'])}</b> (token terisolasi <code>chmod 600</code> &amp; tanpa output <code>[1]+ Done</code>)."
             return False, _esc(out.strip() or "Gagal menulis /etc/profile.d/ssh-alert.sh (pastikan user punya izin root).")
         except Exception as e:
             return False, _esc(e)
@@ -3118,7 +3175,7 @@ class MultiVPSManager:
                 packed_list.append("ufw_rules_local.txt")
             except Exception:
                 pass
-            zf.writestr("manifest.json", json.dumps({"version": "v6.5", "created_at": int(time.time()), "files": packed_list}, indent=2))
+            zf.writestr("manifest.json", json.dumps({"version": "v6.5.1", "created_at": int(time.time()), "files": packed_list}, indent=2))
 
         backup_key = Fernet.generate_key()
         encrypted_bytes = Fernet(backup_key).encrypt(buf.getvalue())
@@ -3305,7 +3362,8 @@ class MultiVPSManager:
         local_sha = ""
         if os.path.isfile(commit_file):
             try:
-                local_sha = open(commit_file, "r", encoding="utf-8").read().strip()
+                with open(commit_file, "r", encoding="utf-8") as cf:
+                    local_sha = cf.read().strip()
             except Exception:
                 local_sha = ""
         try:
