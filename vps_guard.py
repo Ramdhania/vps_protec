@@ -29,7 +29,7 @@ import threading
 import subprocess
 from datetime import datetime
 
-BOT_VERSION = "v5.0"
+BOT_VERSION = "v5.2"
 
 # =============================================================================
 # ENV LOADER & PBKDF2 PASSWORD HASHING (Tanpa dependency pihak ketiga)
@@ -950,6 +950,23 @@ def execute_terminal_command(chat_id: int, raw_cmd: str):
 
     cur_cwd = manager.get_cwd(nid)
 
+    # Kirim indikator progres langsung agar user tahu perintah sedang diproses
+    try:
+        bot.send_chat_action(chat_id, "typing")
+    except Exception:
+        pass
+
+    restart_hint = ""
+    if any(k in cmd for k in ("vps-guard-update", "restart vps-guard", "stop vps-guard")):
+        restart_hint = "\n<i>ℹ️ Perintah ini akan me-restart bot; tunggu ~5–15 detik hingga Dashboard muncul kembali.</i>"
+
+    progress_msg = safe_send(
+        f"⏳ <b>Menjalankan perintah di {esc(node['name'])}...</b>\n"
+        f"<code>{esc(cur_cwd)}$ {esc(cmd[:300])}</code>{restart_hint}"
+    )
+    prog_id = progress_msg.message_id if progress_msg else None
+
+    # Tangani `cd` sederhana agar direktori aktif tersimpan per VPS
     is_simple_cd = (
         (cmd == "cd" or cmd.startswith("cd "))
         and not any(op in cmd for op in ("&&", "||", ";", "|", "\n"))
@@ -961,9 +978,19 @@ def execute_terminal_command(chat_id: int, raw_cmd: str):
             new_path = expanded if os.path.isabs(expanded) else os.path.normpath(os.path.join(cur_cwd, expanded))
             if os.path.isdir(new_path):
                 manager.set_cwd(nid, new_path)
-                safe_send(f"📂 <b>[{esc(node['name'])}]</b> Direktori aktif:\n<code>{esc(new_path)}</code>", reply_markup=build_terminal_keyboard(nid))
+                render_screen(
+                    chat_id,
+                    f"📂 <b>[{esc(node['name'])}]</b> Direktori aktif:\n<code>{esc(new_path)}</code>",
+                    build_terminal_keyboard(nid),
+                    prog_id,
+                )
             else:
-                safe_send(f"❌ Direktori tidak ditemukan: <code>{esc(new_path)}</code>", reply_markup=build_terminal_keyboard(nid))
+                render_screen(
+                    chat_id,
+                    f"❌ Direktori tidak ditemukan: <code>{esc(new_path)}</code>",
+                    build_terminal_keyboard(nid),
+                    prog_id,
+                )
         else:
             try:
                 cd_expr = "cd ~" if target == "~" else f"cd {shlex.quote(target)}"
@@ -971,32 +998,75 @@ def execute_terminal_command(chat_id: int, raw_cmd: str):
                 if rc == 0 and out.strip():
                     new_path = out.strip().splitlines()[-1]
                     manager.set_cwd(nid, new_path)
-                    safe_send(f"📂 <b>[{esc(node['name'])}]</b> Direktori aktif:\n<code>{esc(new_path)}</code>", reply_markup=build_terminal_keyboard(nid))
+                    render_screen(
+                        chat_id,
+                        f"📂 <b>[{esc(node['name'])}]</b> Direktori aktif:\n<code>{esc(new_path)}</code>",
+                        build_terminal_keyboard(nid),
+                        prog_id,
+                    )
                 else:
-                    safe_send(f"❌ Gagal pindah direktori:\n<pre>{esc(out.strip())}</pre>", reply_markup=build_terminal_keyboard(nid))
+                    render_screen(
+                        chat_id,
+                        f"❌ Gagal pindah direktori:\n<pre>{esc(out.strip())}</pre>",
+                        build_terminal_keyboard(nid),
+                        prog_id,
+                    )
             except Exception as e:
-                safe_send(f"❌ Error SSH: <code>{esc(e)}</code>", reply_markup=build_terminal_keyboard(nid))
+                render_screen(
+                    chat_id,
+                    f"❌ Error SSH: <code>{esc(e)}</code>",
+                    build_terminal_keyboard(nid),
+                    prog_id,
+                )
         return
 
+    t0 = time.monotonic()
     try:
         rc, output = manager.run_cmd(node, cmd, cwd=cur_cwd, timeout=TERMINAL_CMD_TIMEOUT)
+        elapsed = time.monotonic() - t0
         output = output or "(tidak ada output)"
-        header = f"💻 <b>[{esc(node['name'])}]</b> <code>{esc(cur_cwd)}$ {esc(cmd)}</code>\nExit code: <code>{rc}</code>\n"
+        rc_badge = "✅" if rc == 0 else "⚠️"
+        header = (
+            f"💻 <b>[{esc(node['name'])}]</b> <code>{esc(cur_cwd)}$ {esc(cmd)}</code>\n"
+            f"{rc_badge} Exit: <code>{rc}</code>  •  ⏱️ <code>{elapsed:.1f}d</code>\n"
+        )
         escaped_output = esc(output)
 
         if len(header) + len(escaped_output) + 20 > 3900:
             preview_raw = output[:900] + "\n...\n[Output panjang — versi lengkap dilampirkan sebagai file .txt]\n...\n" + output[-900:]
             preview_esc = esc(preview_raw)[:3200]
-            safe_send(f"{header}<pre>{preview_esc}</pre>", reply_markup=build_terminal_keyboard(nid))
+            render_screen(
+                chat_id,
+                f"{header}<pre>{preview_esc}</pre>",
+                build_terminal_keyboard(nid),
+                prog_id,
+            )
             bio = io.BytesIO(output.encode("utf-8", errors="replace"))
             bio.name = f"terminal_{nid}_{int(time.time())}.txt"
             bot.send_document(chat_id, bio, caption=f"📄 Output lengkap [{node['name']}]: {cmd[:60]}")
         else:
-            safe_send(f"{header}<pre>{escaped_output}</pre>", reply_markup=build_terminal_keyboard(nid))
+            render_screen(
+                chat_id,
+                f"{header}<pre>{escaped_output}</pre>",
+                build_terminal_keyboard(nid),
+                prog_id,
+            )
     except (subprocess.TimeoutExpired, socket.timeout, TimeoutError):
-        safe_send(f"⏱️ <b>Timeout ({TERMINAL_CMD_TIMEOUT}d):</b> Perintah dihentikan otomatis.", reply_markup=build_terminal_keyboard(nid))
+        elapsed = time.monotonic() - t0
+        render_screen(
+            chat_id,
+            f"⏱️ <b>Timeout ({TERMINAL_CMD_TIMEOUT}d / {elapsed:.1f}d):</b> Perintah dihentikan otomatis.\n"
+            f"<code>{esc(cur_cwd)}$ {esc(cmd[:200])}</code>",
+            build_terminal_keyboard(nid),
+            prog_id,
+        )
     except Exception as e:
-        safe_send(f"❌ Error menjalankan perintah di <b>{esc(node['name'])}</b>:\n<code>{esc(e)}</code>", reply_markup=build_terminal_keyboard(nid))
+        render_screen(
+            chat_id,
+            f"❌ Error menjalankan perintah di <b>{esc(node['name'])}</b>:\n<code>{esc(e)}</code>",
+            build_terminal_keyboard(nid),
+            prog_id,
+        )
 
 
 # =============================================================================
@@ -1694,13 +1764,17 @@ def handle_text_messages(message):
         return
 
     text = (message.text or "").strip()
-    if not text or text.startswith("/"):
+    if not text:
         return
 
     with state_lock:
         wiz_step = add_vps_wizard["step"]
         awaiting_pw = term_state["awaiting_pw"]
         mode_active = term_state["mode_active"]
+
+    # Abaikan teks diawali "/" kecuali sedang di Mode Terminal aktif (mis. /opt/script.sh) atau input password
+    if text.startswith("/") and not (mode_active or awaiting_pw or wiz_step in ("password", "key", "passphrase")):
+        return
 
     if wiz_step:
         cancel_kb = types.InlineKeyboardMarkup()

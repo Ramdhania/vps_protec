@@ -1,6 +1,6 @@
 # 🛡️ VPS Guard Telegram Bot v5 — Multi-VPS & Anti-TAT Guard Edition
 
-Bot Telegram modern untuk memantau, mengamankan, dan mengontrol **banyak VPS Linux sekaligus dari 1 bot Telegram**—dilengkapi **Anti-TAT Agent Guard (live status + auto-block serangan root Tencent TAT)**, **analisis pemilik & keamanan IP koneksi**, **tombol Kick user SSH aktif**, **perintah update otomatis**, **menu slash `/` otomatis di Telegram**, serta **Terminal VPS berpassword khusus bot dengan Strict Auto-Lock**.
+Bot Telegram modern (v5.2) untuk memantau, mengamankan, dan mengontrol **banyak VPS Linux sekaligus dari 1 bot Telegram**—dilengkapi **Anti-TAT Agent Guard (live status + auto-block serangan root Tencent TAT)**, **analisis pemilik & keamanan IP koneksi**, **tombol Kick user SSH aktif**, **perintah update otomatis**, **menu slash `/` otomatis di Telegram**, serta **Terminal VPS berpassword khusus bot dengan Strict Auto-Lock**.
 
 ---
 
@@ -33,7 +33,7 @@ Bot Telegram modern untuk memantau, mengamankan, dan mengontrol **banyak VPS Lin
 
 ### 6. 🖥️ Multi-VPS Terpusat + Terminal Strict Auto-Lock
 - Tambah VPS remote langsung dari Telegram via **🔑 SSH Private Key** (paste teks / upload file key, dengan/tanpa passphrase) atau **🔐 Password SSH**, tersimpan terenkripsi di **Fernet Vault** (`vps_nodes.enc`).
-- **1 Password Bot Terminal (PBKDF2-SHA256, bukan password VPS):** Otomatis mengunci saat pindah VPS, keluar ke Dashboard, idle 10 menit, dan selalu meminta password bot setiap kali masuk terminal (pesan password otomatis terhapus dari chat).
+- **1 Password Bot Terminal (PBKDF2-SHA256, bukan password VPS):** Otomatis mengunci saat pindah VPS, keluar ke Dashboard, idle 10 menit, dan selalu meminta password bot setiap kali masuk terminal (pesan password otomatis terhapus dari chat), lengkap dengan **indikator progres real-time (`⏳ Menjalankan perintah...`)**, durasi eksekusi, dan dukungan path berawalan `/`.
 - Dilengkapi pula: Anti-Miner CPU & Pool Mining, Anti-DDoS/Flood, Fail2Ban Real-Time Alert, Audit Integritas File SHA-256, Alert Akun Telegram Asing, Monitor Bandwidth Real-Time, dan Laporan Harian Multi-VPS.
 
 ---
