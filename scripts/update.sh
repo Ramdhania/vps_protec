@@ -37,8 +37,8 @@ send_tg() {
     local msg="$1"
     if [ "$NOTIFY" -eq 1 ] && [ -r "$ENV_FILE" ] && command -v curl >/dev/null 2>&1; then
         local tok cid
-        tok=$(grep -E '^BOT_TOKEN=' "$ENV_FILE" | tail -n 1 | cut -d'=' -f2- | tr -d "\"'\r\n")
-        cid=$(grep -E '^ADMIN_CHAT_ID=' "$ENV_FILE" | tail -n 1 | cut -d'=' -f2- | tr -d "\"'\r\n")
+        tok=$( { grep -E '^BOT_TOKEN=' "$ENV_FILE" 2>/dev/null || true; } | tail -n 1 | cut -d'=' -f2- | tr -d "\"'\r\n")
+        cid=$( { grep -E '^ADMIN_CHAT_ID=' "$ENV_FILE" 2>/dev/null || true; } | tail -n 1 | cut -d'=' -f2- | tr -d "\"'\r\n")
         if [ -n "$tok" ] && [ -n "$cid" ]; then
             curl -s --max-time 8 -X POST "https://api.telegram.org/bot${tok}/sendMessage" \
                 -d chat_id="${cid}" \
@@ -54,7 +54,7 @@ send_tg() {
 get_server_name() {
     local sname=""
     if [ -r "$ENV_FILE" ]; then
-        sname=$(grep -E "^LOCAL_VPS_NAME=" "$ENV_FILE" 2>/dev/null | tail -n 1 | cut -d"=" -f2- | tr -d "\"'\r\n")
+        sname=$( { grep -E "^LOCAL_VPS_NAME=" "$ENV_FILE" 2>/dev/null || true; } | tail -n 1 | cut -d"=" -f2- | tr -d "\"'\r\n")
     fi
     [ -z "$sname" ] && sname=$(hostname)
     printf '%s' "$sname"
@@ -93,8 +93,8 @@ REPO_URL="https://github.com/Ramdhania/vps_protec.git"
 REPO_BRANCH="main"
 
 if [ -r "$ENV_FILE" ]; then
-    CFG_URL=$(grep -E '^REPO_URL=' "$ENV_FILE" | tail -n 1 | cut -d'=' -f2- | tr -d "\"'\r\n")
-    CFG_BR=$(grep -E '^REPO_BRANCH=' "$ENV_FILE" | tail -n 1 | cut -d'=' -f2- | tr -d "\"'\r\n")
+    CFG_URL=$( { grep -E '^REPO_URL=' "$ENV_FILE" 2>/dev/null || true; } | tail -n 1 | cut -d'=' -f2- | tr -d "\"'\r\n")
+    CFG_BR=$( { grep -E '^REPO_BRANCH=' "$ENV_FILE" 2>/dev/null || true; } | tail -n 1 | cut -d'=' -f2- | tr -d "\"'\r\n")
     [ -n "$CFG_URL" ] && REPO_URL="$CFG_URL"
     [ -n "$CFG_BR" ] && REPO_BRANCH="$CFG_BR"
 fi
@@ -173,6 +173,10 @@ atomic_install "${SRC_DIR}/requirements.txt" "${INSTALL_DIR}/requirements.txt" 6
 if [ -f "${SRC_DIR}/scripts/update.sh" ]; then
     atomic_install "${SRC_DIR}/scripts/update.sh" "${INSTALL_DIR}/update.sh" 755
     ln -sf "${INSTALL_DIR}/update.sh" /usr/local/bin/vps-guard-update
+fi
+if [ -f "${SRC_DIR}/scripts/uninstall.sh" ]; then
+    atomic_install "${SRC_DIR}/scripts/uninstall.sh" "${INSTALL_DIR}/uninstall.sh" 755
+    ln -sf "${INSTALL_DIR}/uninstall.sh" /usr/local/bin/vps-guard-uninstall
 fi
 if [ -f "${SRC_DIR}/scripts/security-guard.sh" ]; then
     atomic_install "${SRC_DIR}/scripts/security-guard.sh" "${INSTALL_DIR}/security-guard.sh" 755

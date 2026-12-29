@@ -80,6 +80,9 @@ for d in /proc/[0-9]*; do
     comm=$(cat "$d/comm" 2>/dev/null | tr -d '\r\n' || true)
     exe=$(readlink "$d/exe" 2>/dev/null || true)
     [ -z "$exe" ] && continue
+    case "$(printf '%s' "$comm" | tr '[:upper:]' '[:lower:]')" in
+        dns-vless-serve|dns-vless-hc-bi|dns-vless-1ft-b|dns-vless-bot) continue ;;
+    esac
     if [ -n "$WL_REGEX" ] && printf '%s' "$comm" | tr '[:upper:]' '[:lower:]' | grep -Eq "^(${WL_REGEX})$"; then
         continue
     fi

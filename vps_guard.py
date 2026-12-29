@@ -36,7 +36,7 @@ import threading
 import subprocess
 from datetime import datetime
 
-BOT_VERSION = "v6.2"
+BOT_VERSION = "v6.5"
 
 # =============================================================================
 # ENV LOADER & PBKDF2 PASSWORD HASHING (Tanpa dependency pihak ketiga)
@@ -171,6 +171,7 @@ def cli_restore_backup(backup_path: str):
         "panic_state.json",
         "auth_keys_whitelist.json",
         "backup_state.json",
+        "watchdog_prefs.json",
         "ufw_rules_local.txt",
         "manifest.json",
     }
@@ -226,8 +227,9 @@ from ui_helpers import (
     build_patch_keyboard,
     build_backup_keyboard,
     build_update_keyboard,
+    build_slowdns_diag_keyboard,
 )
-from vps_manager import MultiVPSManager, inspect_tat_log_line, KNOWN_ATTACKER_IPS, proc_matches_whitelist, is_known_miner_proc, is_protected_system_proc
+from vps_manager import MultiVPSManager, inspect_tat_log_line, KNOWN_ATTACKER_IPS, PERMANENT_SLOWDNS_PROCS, SLOWDNS_REQUIRED_UFW_PORTS, proc_matches_whitelist, is_known_miner_proc, is_protected_system_proc
 
 load_env(ENV_PATH)
 
@@ -330,7 +332,7 @@ MINING_PORTS = {
 DEFAULT_WHITELIST_PROCS = [
     s.strip() for s in os.getenv(
         "WHITELIST_PROCS",
-        "dns-vless-serve,xray,v2ray,sing-box,dnstt-server,nginx,haproxy,dropbear",
+        "dns-vless-serve,dns-vless-hc-bi,dns-vless-1ft-b,dns-vless-bot,xray,v2ray,sing-box,dnstt-server,nginx,haproxy,dropbear",
     ).split(",") if s.strip()
 ]
 
@@ -420,6 +422,7 @@ whitelist_data = {
 
 def load_whitelist() -> dict:
     with state_lock:
+        loaded = False
         if os.path.exists(WHITELIST_FILE):
             try:
                 with open(WHITELIST_FILE, "r", encoding="utf-8") as f:
@@ -427,15 +430,35 @@ def load_whitelist() -> dict:
                 whitelist_data["procs"] = sorted({str(x).strip() for x in raw.get("procs", []) if str(x).strip()})
                 whitelist_data["ports"] = sorted({int(x) for x in raw.get("ports", []) if str(x).isdigit()})
                 whitelist_data["ips"] = sorted({str(x).strip() for x in raw.get("ips", []) if str(x).strip()})
-                return {k: list(v) for k, v in whitelist_data.items()}
+                loaded = True
             except Exception as e:
                 logger.error(f"Gagal membaca whitelist.json: {e}")
 
-        whitelist_data["procs"] = sorted(set(DEFAULT_WHITELIST_PROCS))
-        whitelist_data["ports"] = sorted(set(DEFAULT_WHITELIST_PORTS))
-        whitelist_data["ips"] = sorted(set(DEFAULT_WHITELIST_IPS))
-        _save_whitelist_unlocked()
+        if not loaded:
+            whitelist_data["procs"] = sorted(set(DEFAULT_WHITELIST_PROCS) | set(PERMANENT_SLOWDNS_PROCS))
+            whitelist_data["ports"] = sorted(set(DEFAULT_WHITELIST_PORTS))
+            whitelist_data["ips"] = sorted(set(DEFAULT_WHITELIST_IPS))
+            _save_whitelist_unlocked()
+            return {k: list(v) for k, v in whitelist_data.items()}
+
+        # Pastikan seluruh proses SlowDNS permanen selalu ada di whitelist.json (otomatis saat upgrade!)
+        cur_lower = {p.lower() for p in whitelist_data["procs"]}
+        missing_perm = [p for p in PERMANENT_SLOWDNS_PROCS if p.lower() not in cur_lower]
+        if missing_perm:
+            whitelist_data["procs"] = sorted(set(whitelist_data["procs"]) | set(PERMANENT_SLOWDNS_PROCS))
+            _save_whitelist_unlocked()
         return {k: list(v) for k, v in whitelist_data.items()}
+
+
+def ensure_slowdns_whitelist() -> tuple[bool, list]:
+    """Memastikan seluruh proses SlowDNS permanen tersimpan rapi di whitelist.json."""
+    with state_lock:
+        cur_lower = {p.lower() for p in whitelist_data["procs"]}
+        added = [p for p in PERMANENT_SLOWDNS_PROCS if p.lower() not in cur_lower]
+        if added:
+            whitelist_data["procs"] = sorted(set(whitelist_data["procs"]) | set(PERMANENT_SLOWDNS_PROCS))
+        _save_whitelist_unlocked()
+        return True, added
 
 
 def _save_whitelist_unlocked():
@@ -448,12 +471,17 @@ def _save_whitelist_unlocked():
 
 def get_whitelist_sets() -> tuple[set, set, set]:
     with state_lock:
-        return set(whitelist_data["procs"]), set(whitelist_data["ports"]), set(whitelist_data["ips"])
+        return set(whitelist_data["procs"]) | set(PERMANENT_SLOWDNS_PROCS), set(whitelist_data["ports"]), set(whitelist_data["ips"])
 
 
 def get_whitelist_snapshot() -> dict:
     with state_lock:
-        return {k: list(v) for k, v in whitelist_data.items()}
+        return {
+            "procs": list(whitelist_data["procs"]),
+            "ports": list(whitelist_data["ports"]),
+            "ips": list(whitelist_data["ips"]),
+            "permanent_procs": list(PERMANENT_SLOWDNS_PROCS),
+        }
 
 
 def add_whitelist_item(kind: str, raw_val: str) -> tuple[bool, str]:
@@ -495,10 +523,13 @@ def remove_whitelist_item(kind: str, idx: int) -> tuple[bool, str]:
     k = key_map.get(kind)
     if not k:
         return False, "Tipe tidak valid."
+    perm_lower = {p.lower() for p in PERMANENT_SLOWDNS_PROCS}
     with state_lock:
         arr = whitelist_data[k]
         if idx < 0 or idx >= len(arr):
             return False, "Item sudah dihapus atau tidak ditemukan."
+        if k == "procs" and str(arr[idx]).strip().lower() in perm_lower:
+            return False, f"🔒 Proses <code>{esc(arr[idx])}</code> adalah <b>Whitelist Permanen SlowDNS</b> bawaan SC sehingga tidak dapat dihapus."
         removed = arr.pop(idx)
         _save_whitelist_unlocked()
         return True, f"Item <code>{esc(removed)}</code> dihapus dari Whitelist."
@@ -514,6 +545,7 @@ def register_bot_commands():
         types.BotCommand("status", "Cek CPU, RAM, Disk & Uptime"),
         types.BotCommand("tat", "Cloud Agents & Proteksi TAT Agent"),
         types.BotCommand("security", "Security Hub (Siluman/Port/Watchdog/Patch)"),
+        types.BotCommand("slowdns", "Diagnosa Port UFW & Whitelist SlowDNS"),
         types.BotCommand("keys", "Whitelist authorized_keys & Auto-Heal"),
         types.BotCommand("guard", "Jalankan Security-Guard Bersih Instan"),
         types.BotCommand("panic", "Panic Mode / Lockdown SSH 1-Klik"),
@@ -962,7 +994,7 @@ def get_dashboard_view() -> tuple[str, types.InlineKeyboardMarkup]:
         f"• <b>Koneksi:</b> <code>{esc(mode_tag)}</code>\n"
         f"• <b>Total Server:</b> <code>{len(nodes)} VPS</code> terhubung\n"
         f"{panic_line}"
-        f"• <b>Cloud Agents:</b> {tat_st['badge']}  <i>(Auto-TAT: {auto_tat})</i>\n"
+        f"• <b>Cloud Agents:</b> {esc(tat_st['badge'])}  <i>(Auto-TAT: {auto_tat})</i>\n"
         f"• <b>Auto-Kill:</b> Miner {'ON' if AUTO_KILL_MINER else 'OFF'} | CPU≥{int(AUTO_KILL_CPU_THRESHOLD)}% {'ON' if AUTO_KILL_HIGH_CPU else 'OFF'}\n"
         f"• <b>Auto-Backup:</b> {'🟢 ' + esc(AUTO_BACKUP_LABEL) if is_auto_backup_effective() else '🔴 OFF'}  |  <b>Auto-Update:</b> {'🟢 ON' if AUTO_UPDATE_BOT else '🔴 OFF'}\n"
         f"• <b>Watchdog:</b> {auto_wd}  |  <b>Terminal:</b> {term_status}\n"
@@ -985,7 +1017,7 @@ def get_tat_view(node: dict) -> tuple[str, types.InlineKeyboardMarkup]:
     auto_str = "🟢 AKTIF (Otomatis kill/mask &amp; ban IP jika ada akses TAT)" if AUTO_BLOCK_TAT else "🔴 NONAKTIF"
 
     lines = [
-        f"• <b>Status Live:</b> <b>{st['status_text']}</b>",
+        f"• <b>Status Live:</b> <b>{esc(st['status_text'])}</b>",
         f"• <b>Systemd Active:</b> <code>{esc(st['active_str'])}</code>",
         f"• <b>Systemd Enabled:</b> <code>{esc(st['enabled_str'])}</code>",
         f"• <b>PID Berjalan:</b> <code>{esc(pids_str)}</code>",
@@ -1062,7 +1094,7 @@ def get_status_view(node: dict) -> tuple[str, types.InlineKeyboardMarkup]:
         f"<i>Terpakai:</i> <code>{st['disk_used_gb']} GB / {st['disk_total_gb']} GB</code>\n\n"
         f"• <b>Hostname:</b> <code>{esc(st['hostname'])}</code>\n"
         f"• <b>Uptime:</b> <code>{fmt_uptime(st['uptime_sec'])}</code>\n"
-        f"• <b>TAT Agent:</b> {tat_st['badge']}\n"
+        f"• <b>TAT Agent:</b> {esc(tat_st['badge'])}\n"
         f"• <b>IP Diblokir (24j):</b> <code>{get_bans_last_24h()}</code>"
     )
     text = format_card(
@@ -1246,9 +1278,26 @@ def get_services_view(node: dict) -> tuple[str, types.InlineKeyboardMarkup]:
     return text, build_back_refresh_keyboard("m:svc")
 
 
+def format_audit_findings_html(analysis: dict) -> str:
+    findings = analysis.get("findings", [])
+    if not findings:
+        return ""
+    blocks = [f"<b>📋 Kesimpulan:</b>\n{esc(analysis.get('overall_verdict', ''))}"]
+    detail_lines = []
+    for f in findings[:6]:
+        detail_lines.append(
+            f"• {esc(f['badge'])} — <b>{esc(f['title'])}</b>\n"
+            f"   <i>{esc(f['reason'])}</i>"
+        )
+    if len(findings) > 6:
+        detail_lines.append(f"<i>...dan {len(findings) - 6} perubahan lainnya.</i>")
+    blocks.append("<b>🔎 Detail Perubahan:</b>\n" + "\n".join(detail_lines))
+    return "\n\n".join(blocks)
+
+
 def get_audit_view(node: dict) -> tuple[str, types.InlineKeyboardMarkup]:
     try:
-        changes, current = manager.check_audit(node)
+        changes, current, analysis = manager.check_audit_detailed(node)
     except Exception as e:
         return format_card("🔍 AUDIT KEAMANAN", esc(node["name"]), f"❌ Error: <code>{esc(e)}</code>"), build_back_refresh_keyboard("m:audit")
 
@@ -1267,16 +1316,16 @@ def get_audit_view(node: dict) -> tuple[str, types.InlineKeyboardMarkup]:
     for k, label in labels.items():
         info = current.get(k, {})
         if k in changed_keys:
-            lines.append(f"⚠️ <b>BERUBAH:</b> {esc(label)} (<code>{info.get('lines', 0)}</code> baris)")
+            lines.append(f"⚠️ <b>BERUBAH:</b> {label} (<code>{info.get('lines', 0)}</code> item)")
         else:
-            lines.append(f"✅ <b>Aman:</b> {esc(label)} (<code>{info.get('lines', 0)}</code> baris)")
+            lines.append(f"✅ <b>Aman:</b> {label} (<code>{info.get('lines', 0)}</code> item)")
 
     if changes:
-        lines.append("\n<blockquote>Jika perubahan ini sah, klik tombol <b>Reset Baseline</b> di bawah.</blockquote>")
+        lines.append("\n" + format_audit_findings_html(analysis))
 
     text = format_card(
         f"🔍 AUDIT FILE SENSITIF — {esc(node['name'])}",
-        "Integritas SHA-256 file penting sistem",
+        "Integritas SHA-256 &amp; Analisa Keamanan Perubahan",
         "\n".join(lines),
     )
     kb = types.InlineKeyboardMarkup(row_width=2)
@@ -1291,7 +1340,11 @@ def get_audit_view(node: dict) -> tuple[str, types.InlineKeyboardMarkup]:
 
 def get_whitelist_view() -> tuple[str, types.InlineKeyboardMarkup]:
     wl = get_whitelist_snapshot()
-    procs_str = ", ".join(f"<code>{esc(p)}</code>" for p in wl["procs"]) if wl["procs"] else "<i>(kosong)</i>"
+    perm_set = {x.lower() for x in wl.get("permanent_procs", [])}
+    procs_str = ", ".join(
+        (f"🔒<code>{esc(p)}</code>" if p.lower() in perm_set else f"<code>{esc(p)}</code>")
+        for p in wl["procs"]
+    ) if wl["procs"] else "<i>(kosong)</i>"
     ports_str = ", ".join(f"<code>{p}</code>" for p in wl["ports"]) if wl["ports"] else "<i>(kosong)</i>"
     ips_str = ", ".join(f"<code>{esc(ip)}</code>" for ip in wl["ips"]) if wl["ips"] else "<i>(kosong)</i>"
 
@@ -1310,8 +1363,101 @@ def get_whitelist_view() -> tuple[str, types.InlineKeyboardMarkup]:
         "Kelola Proses, Port, &amp; IP Terpercaya",
         body,
     )
-    has_items = bool(wl["procs"] or wl["ports"] or wl["ips"])
+    deletable_procs = [p for p in wl["procs"] if p.lower() not in perm_set]
+    has_items = bool(deletable_procs or wl["ports"] or wl["ips"])
     return text, build_whitelist_keyboard(has_items)
+
+
+def get_slowdns_diag_view() -> tuple[str, types.InlineKeyboardMarkup]:
+    nodes = manager.list_nodes()
+    active = manager.get_active_node()
+    wl_procs, _, _ = get_whitelist_sets()
+
+    # Cek Whitelist Permanen SlowDNS
+    wl_lower = {p.lower() for p in wl_procs}
+    wl_items_lines = []
+    missing_wl = []
+    for proc in PERMANENT_SLOWDNS_PROCS:
+        ok_p = proc.lower() in wl_lower
+        if not ok_p:
+            missing_wl.append(proc)
+        wl_items_lines.append(f"  {'✅ 🔒' if ok_p else '❌'} <code>{esc(proc)}</code>")
+
+    # Diagnosa UFW 5 Port & Service SlowDNS di SEMUA VPS terdaftar
+    node_blocks = []
+    active_needs_ufw = False
+    any_needs_ufw = False
+
+    for n in nodes:
+        diag = manager.diagnose_slowdns(n, wl_procs)
+        is_act = " <i>(Aktif)</i>" if n["id"] == active["id"] else ""
+        if not diag["online"]:
+            any_needs_ufw = True
+            if n["id"] == active["id"]:
+                active_needs_ufw = True
+            node_blocks.append(
+                f"🔴 <b>{esc(n['name'])}</b> (<code>{esc(n['host'])}</code>){is_act}\n"
+                f"   • Gagal konek: <code>{esc(diag['error'][:120])}</code>"
+            )
+            continue
+
+        ufw_st = diag["ufw_status"]
+        ufw_ic = "🟢" if ufw_st == "active" else ("🟡" if ufw_st == "inactive" else "🔴")
+        port_chips = []
+        for p_spec, _ in SLOWDNS_REQUIRED_UFW_PORTS:
+            ok_pt = diag["ports"].get(p_spec, False)
+            port_chips.append(f"{'✅' if ok_pt else '❌'}<code>{p_spec}</code>")
+
+        needs_fix = (ufw_st == "missing") or bool(diag["missing_ports"])
+        if needs_fix:
+            any_needs_ufw = True
+            if n["id"] == active["id"]:
+                active_needs_ufw = True
+
+        svc_txt = ""
+        if diag["services"]:
+            s_chips = [
+                f"{'🟢' if st == 'active' else '🔴'}<code>{esc(sn)}</code>"
+                for sn, st in diag["services"]
+            ]
+            svc_txt = "\n   • <b>Service:</b> " + " ".join(s_chips)
+
+        status_hdr = "✅" if not needs_fix else "⚠️"
+        node_blocks.append(
+            f"{status_hdr} <b>{esc(n['name'])}</b> (<code>{esc(n['host'])}</code>){is_act}\n"
+            f"   • <b>UFW:</b> {ufw_ic} <code>{esc(ufw_st.upper())}</code>\n"
+            f"   • <b>Port:</b> {' '.join(port_chips)}{svc_txt}"
+        )
+
+    overall = (
+        "🟢 <b>SEMUA SIAP!</b> Seluruh port UFW SlowDNS &amp; Whitelist permanen sudah aktif di semua VPS."
+        if (not any_needs_ufw and not missing_wl)
+        else "⚠️ <b>BELUM LENGKAP!</b> Klik tombol perbaikan 1-klik di bawah untuk langsung menerapkan semuanya."
+    )
+
+    body = (
+        f"{overall}\n\n"
+        f"<b>1️⃣ Status 7 Port UFW SlowDNS ({len(nodes)} VPS):</b>\n"
+        + "\n\n".join(node_blocks)
+        + "\n\n<b>2️⃣ Whitelist Proses SlowDNS (Permanen di SC):</b>\n"
+        + "\n".join(wl_items_lines)
+        + "\n\n<blockquote>ℹ️ Jangan lupa pastikan port <b>UDP/TCP 53, 5300</b> serta <b>TCP 80, 443, 8089</b> juga sudah dibuka di <b>Firewall Panel Provider</b> (Tencent Cloud / DigitalOcean).</blockquote>"
+    )
+    text = format_card(
+        "🩺 DIAGNOSA SLOWDNS — UFW &amp; WHITELIST",
+        f"Cek Otomatis Semua VPS ({len(nodes)} Server)",
+        body,
+        datetime.now().strftime("⏱️ %H:%M:%S"),
+    )
+    kb = build_slowdns_diag_keyboard(
+        active_node_id=active["id"],
+        active_node_name=active["name"],
+        active_needs_ufw=active_needs_ufw,
+        any_needs_ufw=any_needs_ufw,
+        total_nodes=len(nodes),
+        needs_wl=bool(missing_wl),
+    )
+    return text, kb
 
 
 def get_security_hub_view(node: dict) -> tuple[str, types.InlineKeyboardMarkup]:
@@ -1361,21 +1507,28 @@ def get_watchdog_view(node: dict) -> tuple[str, types.InlineKeyboardMarkup]:
     if not wd.get("online"):
         return format_card("🛡️ WATCHDOG", esc(node["name"]), f"❌ Offline: <code>{esc(wd.get('error', ''))}</code>"), build_back_refresh_keyboard("m:sec")
 
+    nid = node["id"]
+    ssh_muted = manager.is_ssh_pw_muted(nid)
     ufw_ic = "🟢" if wd["ufw"] == "active" else "🔴"
     f2b_ic = "🟢" if wd["f2b_active"] == "active" else "🔴"
-    ssh_ic = "🟢" if wd["ssh_pw"] == "no" else ("🔴" if wd["ssh_pw"] == "yes" else "🟡")
+    ssh_ic = "🟢" if wd["ssh_pw"] == "no" else ("🔕" if ssh_muted else ("🔴" if wd["ssh_pw"] == "yes" else "🟡"))
     auto_txt = "🟢 ON (Otomatis pulihkan UFW &amp; Fail2Ban jika dimatikan)" if AUTO_HEAL_WATCHDOG else "🔴 OFF"
+    mute_txt = "🔴 DIMATIKAN (Khusus VPS ini; VPS lain tetap aktif)" if ssh_muted else "🟢 AKTIF"
 
     lines = [
         node_label_line(node),
         f"• {ufw_ic} <b>UFW Firewall:</b> <code>{esc(wd['ufw'].upper())}</code>",
         f"• {f2b_ic} <b>Fail2Ban:</b> <code>{esc(wd['f2b_active'].upper())}</code> (enabled: <code>{esc(wd['f2b_enabled'])}</code>)",
         f"• {ssh_ic} <b>SSH PasswordAuth:</b> <code>{esc(wd['ssh_pw'].upper())}</code> (Port <code>{wd['ssh_port']}</code>)",
+        f"• 🔕 <b>Notif SSH PW (VPS Ini):</b> {mute_txt}",
         f"• 🔑 <b>SSH Authorized Keys:</b> <code>{wd['auth_keys']}</code> key terdaftar",
         f"• 🤖 <b>Auto-Heal Watchdog:</b> {auto_txt}",
     ]
-    if wd["issues"]:
-        lines.append("\n<b>⚠️ Masalah Terdeteksi:</b>\n" + "\n".join(f"  • {esc(i)}" for i in wd["issues"]))
+    visible_issues = [i for i in wd["issues"] if not (ssh_muted and "SSH PasswordAuthentication" in i)]
+    if visible_issues:
+        lines.append("\n<b>⚠️ Masalah Aktif:</b>\n" + "\n".join(f"  • {esc(i)}" for i in visible_issues))
+    elif ssh_muted and wd["ssh_pw"] == "yes":
+        lines.append("\n✅ <b>UFW &amp; Fail2Ban aman.</b> Notif <code>SSH PasswordAuthentication: YES</code> sedang dimatikan khusus untuk VPS ini.")
     else:
         lines.append("\n✅ <b>Semua pertahanan inti dalam kondisi aman &amp; aktif.</b>")
 
@@ -1386,12 +1539,14 @@ def get_watchdog_view(node: dict) -> tuple[str, types.InlineKeyboardMarkup]:
     )
     kb = types.InlineKeyboardMarkup(row_width=2)
     if wd["ufw"] != "active" or wd["f2b_active"] != "active":
-        kb.add(types.InlineKeyboardButton("🛠️ Pulihkan UFW &amp; Fail2Ban", callback_data=f"sec:wdheal:{node['id']}"))
+        kb.add(types.InlineKeyboardButton("🛠️ Pulihkan UFW &amp; Fail2Ban", callback_data=f"sec:wdheal:{nid}"))
     if wd["ssh_pw"] == "yes":
-        kb.add(types.InlineKeyboardButton("🔒 Matikan Password SSH Sekarang", callback_data=f"sec:wdssh:{node['id']}"))
+        kb.add(types.InlineKeyboardButton("🔒 Matikan Password SSH Sekarang", callback_data=f"sec:wdssh:{nid}"))
+    mute_btn_lbl = "🔔 Aktifkan Notif SSH PW (VPS Ini)" if ssh_muted else "🔕 Matikan Notif SSH PW (VPS Ini)"
+    kb.add(types.InlineKeyboardButton(mute_btn_lbl, callback_data=f"sec:wdmutetog:{nid}"))
     kb.add(
         types.InlineKeyboardButton(
-            f"🔑 Auto-SSH Key-Only: {'ON ✅' if AUTO_HARDEN_SSH_KEYONLY else 'OFF ❌'}",
+            f"🔑 Auto-SSH Key-Only (Global): {'ON ✅' if AUTO_HARDEN_SSH_KEYONLY else 'OFF ❌'}",
             callback_data="sec:sshtoggle",
         )
     )
@@ -1400,7 +1555,6 @@ def get_watchdog_view(node: dict) -> tuple[str, types.InlineKeyboardMarkup]:
         types.InlineKeyboardButton("🏠 Dashboard", callback_data="m:home"),
     )
     return text, kb
-
 
 
 def get_auth_keys_view(node: dict) -> tuple[str, types.InlineKeyboardMarkup]:
@@ -1560,7 +1714,7 @@ def get_panic_view(node: dict) -> tuple[str, types.InlineKeyboardMarkup]:
             f"1. Memutus paksa (<b>Kick</b>) semua sesi SSH aktif.\n"
             f"2. Mengunci sesi Terminal bot seketika.\n"
             f"3. Menutup port SSH dari seluruh publik via UFW (hanya mengizinkan IP Whitelist &amp; server bot utama).\n\n"
-            f"<blockquote>⚠️ Anda tetap bisa mengontrol & membuka lockdown kapan saja lewat bot Telegram ini.</blockquote>"
+            f"<blockquote>⚠️ Anda tetap bisa mengontrol &amp; membuka lockdown kapan saja lewat bot Telegram ini.</blockquote>"
         )
 
     text = format_card(
@@ -1597,8 +1751,8 @@ def get_backup_view() -> tuple[str, types.InlineKeyboardMarkup]:
         f"{extra_note}\n\n"
         f"<b>Isi File Backup Terenkripsi (.vgbackup):</b>\n"
         f"• <code>.env</code>, <code>.vault.key</code>, <code>vps_nodes.enc</code>\n"
-        f"• Whitelist proses/port/IP & <code>authorized_keys</code>\n"
-        f"• Baseline Audit/Port & aturan Firewall UFW"
+        f"• Whitelist proses/port/IP &amp; <code>authorized_keys</code>\n"
+        f"• Baseline Audit/Port &amp; aturan Firewall UFW"
     )
     text = format_card(
         "💾 BACKUP TERENKRIPSI BOT",
@@ -2016,6 +2170,16 @@ def cmd_guard(message):
     bot.reply_to(message, card, reply_markup=build_back_refresh_keyboard("m:sec"))
 
 
+@bot.message_handler(commands=["slowdns", "sddiag"])
+@guard_handler("cmd_slowdns")
+def cmd_slowdns(message):
+    if not is_admin_msg(message):
+        return
+    reset_wizards(lock_terminal=True)
+    text, kb = get_slowdns_diag_view()
+    bot.reply_to(message, text, reply_markup=kb)
+
+
 @bot.message_handler(commands=["security", "sec"])
 @guard_handler("cmd_security")
 def cmd_security(message):
@@ -2290,10 +2454,18 @@ def handle_callbacks(call):
         render_screen(ADMIN_CHAT_ID, text, kb, msg_id)
     elif data == "wl:delmenu":
         wl = get_whitelist_snapshot()
+        perm_set = {x.lower() for x in wl.get("permanent_procs", [])}
+        has_del = bool([p for p in wl["procs"] if p.lower() not in perm_set] or wl["ports"] or wl["ips"])
+        body_del = (
+            "Setelah dihapus, item tersebut akan kembali dipantau secara normal.\n"
+            "<i>(Proses SlowDNS bertanda 🔒 bersifat permanen &amp; tidak ditampilkan di sini.)</i>"
+            if has_del
+            else "ℹ️ Tidak ada item whitelist tambahan yang bisa dihapus (hanya tersisa Whitelist Permanen SlowDNS 🔒)."
+        )
         card = format_card(
             "🗑️ HAPUS ITEM WHITELIST",
             "Klik item yang ingin dicabut dari pengecualian",
-            "Setelah dihapus, item tersebut akan kembali dipantau secara normal.",
+            body_del,
         )
         render_screen(ADMIN_CHAT_ID, card, build_whitelist_delete_keyboard(wl), msg_id)
     elif data.startswith("wl:add:"):
@@ -2380,6 +2552,39 @@ def handle_callbacks(call):
         text, kb = get_tat_view(active)
         render_screen(ADMIN_CHAT_ID, text, kb, msg_id)
     # --- Security Hub, Watchdog, Stealth Scan, Ports, Patch, Panic Mode, Backup ---
+    elif data == "m:sddiag":
+        text, kb = get_slowdns_diag_view()
+        render_screen(ADMIN_CHAT_ID, text, kb, msg_id)
+    elif data.startswith("sd:ufw:"):
+        nid = data.split(":", 2)[2]
+        node = manager.get_node(nid) or active
+        ok, msg = manager.apply_slowdns_ufw_ports(node)
+        safe_send(f"{'✅' if ok else '❌'} {msg}")
+        text, kb = get_slowdns_diag_view()
+        render_screen(ADMIN_CHAT_ID, text, kb, msg_id)
+    elif data == "sd:ufwall":
+        results = []
+        for n in manager.list_nodes():
+            ok, msg = manager.apply_slowdns_ufw_ports(n)
+            results.append(f"{'✅' if ok else '❌'} {msg}")
+        safe_send("🌐 <b>Hasil Buka 7 Port SlowDNS (Semua VPS):</b>\n" + "\n".join(results))
+        text, kb = get_slowdns_diag_view()
+        render_screen(ADMIN_CHAT_ID, text, kb, msg_id)
+    elif data == "sd:wl":
+        ensure_slowdns_whitelist()
+        procs_html = ", ".join(f"<code>{esc(p)}</code>" for p in PERMANENT_SLOWDNS_PROCS)
+        safe_send(f"✅ <b>Whitelist SlowDNS Permanen aktif!</b>\nProses terlindungi: {procs_html}")
+        text, kb = get_slowdns_diag_view()
+        render_screen(ADMIN_CHAT_ID, text, kb, msg_id)
+    elif data == "sd:fixall":
+        ensure_slowdns_whitelist()
+        results = ["✅ Whitelist Permanen SlowDNS (<code>dns-vless-serve, dns-vless-hc-bi, dns-vless-1ft-b, dns-vless-bot</code>) tersinkronkan."]
+        for n in manager.list_nodes():
+            ok, msg = manager.apply_slowdns_ufw_ports(n)
+            results.append(f"{'✅' if ok else '❌'} {msg}")
+        safe_send("⚡ <b>Hasil Perbaikan Lengkap SlowDNS:</b>\n" + "\n".join(results))
+        text, kb = get_slowdns_diag_view()
+        render_screen(ADMIN_CHAT_ID, text, kb, msg_id)
     elif data == "m:sec":
         text, kb = get_security_hub_view(active)
         render_screen(ADMIN_CHAT_ID, text, kb, msg_id)
@@ -2569,6 +2774,40 @@ def handle_callbacks(call):
         node = manager.get_node(nid) or active
         _, acts = manager.heal_watchdog(node, fix_ufw=False, fix_f2b=False, fix_ssh_pw=True)
         safe_send(f"🔒 <b>[{esc(node['name'])}] SSH Hardening:</b>\n" + "\n".join(acts))
+        text, kb = get_watchdog_view(node)
+        render_screen(ADMIN_CHAT_ID, text, kb, msg_id)
+    elif data.startswith("sec:wdmute:"):
+        nid = data.split(":", 2)[2]
+        node = manager.get_node(nid)
+        if not node:
+            return
+        manager.set_ssh_pw_muted(nid, True)
+        kb = types.InlineKeyboardMarkup(row_width=2)
+        kb.add(
+            types.InlineKeyboardButton("🔔 Aktifkan Kembali", callback_data=f"sec:wdmutetog:{nid}"),
+            types.InlineKeyboardButton("🛡️ Panel Watchdog", callback_data=f"sec:wd:{nid}"),
+        )
+        card = format_card(
+            f"🔕 [{esc(node['name'])}] NOTIF SSH PASSWORD DIMATIKAN",
+            f"VPS: {esc(node['name'])} ({esc(node['host'])}) • Pengaturan Per-VPS",
+            f"{node_label_line(node)}\n\n"
+            f"• Notifikasi <code>⚠️ SSH PasswordAuthentication: YES</code> <b>dimatikan khusus untuk VPS ini saja</b>.\n"
+            f"• Notifikasi pada <b>VPS lain tetap aktif</b> seperti biasa.\n"
+            f"• Notifikasi <b>UFW</b> &amp; <b>Fail2Ban</b> pada VPS ini tetap aktif.\n\n"
+            f"<blockquote>💡 Anda bisa menyalakannya kembali kapan saja lewat tombol di bawah atau menu <b>🧰 Security Hub → 🛡️ Watchdog</b>.</blockquote>",
+        )
+        safe_send(card, reply_markup=kb)
+    elif data.startswith("sec:wdmutetog:"):
+        nid = data.split(":", 2)[2]
+        node = manager.get_node(nid) or active
+        now_muted = manager.toggle_ssh_pw_muted(node["id"])
+        if now_muted:
+            safe_send(
+                f"🔕 Notifikasi <code>SSH PasswordAuthentication: YES</code> <b>dimatikan khusus untuk {esc(node['name'])}</b>. "
+                f"VPS lain tetap aktif, dan alert UFW/Fail2Ban di VPS ini tetap berjalan."
+            )
+        else:
+            safe_send(f"🔔 Notifikasi <code>SSH PasswordAuthentication: YES</code> <b>diaktifkan kembali</b> untuk <b>{esc(node['name'])}</b>.")
         text, kb = get_watchdog_view(node)
         render_screen(ADMIN_CHAT_ID, text, kb, msg_id)
     elif data.startswith("sec:patch:"):
@@ -2971,7 +3210,7 @@ def handle_document(message):
         card = format_card(
             "🔑 PASSPHRASE PRIVATE KEY",
             "Opsional",
-            "Private key berhasil diterima & pesan file sudah dihapus.\n"
+            "Private key berhasil diterima &amp; pesan file sudah dihapus.\n"
             "Jika key Anda memakai <b>passphrase</b>, kirim sekarang. Jika tidak, klik tombol di bawah.",
         )
         safe_send(card, reply_markup=kb)
@@ -3147,7 +3386,7 @@ def handle_text_messages(message):
             card = format_card(
                 "🔑 PASSPHRASE PRIVATE KEY",
                 "Opsional",
-                "Private key berhasil diterima & pesan teks sudah dihapus.\n"
+                "Private key berhasil diterima &amp; pesan teks sudah dihapus.\n"
                 "Jika key Anda memakai <b>passphrase</b>, kirim sekarang. Jika tidak, klik tombol di bawah.",
             )
             safe_send(card, reply_markup=kb)
@@ -3481,17 +3720,27 @@ def inspect_node_security(node: dict, cpu_streaks: dict, last_audit_map: dict):
     if now - last_audit_map.get(nid, 0) >= 90:
         last_audit_map[nid] = now
         try:
-            changes, _ = manager.check_audit(node)
+            changes, _, analysis = manager.check_audit_detailed(node)
             if changes:
-                details = "\n".join(
-                    f"• <code>{esc(k)}</code> (baris: {old_l} → {new_l})" for k, old_l, new_l in changes
+                summary_lines = "\n".join(
+                    f"• <code>{esc(k)}</code> (item: {old_l} → {new_l})" for k, old_l, new_l in changes
                 )
-                kb = types.InlineKeyboardMarkup()
+                verdict_html = format_audit_findings_html(analysis)
+                ov_lvl = analysis.get("overall_level", "warn")
+                icon_hdr = "🚨" if ov_lvl == "danger" else ("✅" if ov_lvl == "safe" else "🛡️")
+                sub_tag = (
+                    "TERDETEKSI PERUBAHAN BERBAHAYA!"
+                    if ov_lvl == "danger"
+                    else ("Perubahan Resmi Bot / Aman" if ov_lvl == "safe" else "Perlu Pemeriksaan Admin")
+                )
+                kb = types.InlineKeyboardMarkup(row_width=1)
                 kb.add(types.InlineKeyboardButton("✅ Tandai Aman (Reset Baseline)", callback_data=f"ar:{nid}"))
                 card = format_card(
-                    f"🛡️ [{esc(node['name'])}] PERUBAHAN FILE SISTEM",
-                    f"VPS: {esc(node['name'])} ({esc(node['host'])}) • File sensitif dimodifikasi!",
-                    f"{node_label_line(node)}\n\n{details}\n\n<blockquote>Periksa segera apakah perubahan ini dilakukan oleh Anda.</blockquote>",
+                    f"{icon_hdr} [{esc(node['name'])}] PERUBAHAN FILE SISTEM",
+                    f"VPS: {esc(node['name'])} ({esc(node['host'])}) • {sub_tag}",
+                    f"{node_label_line(node)}\n\n"
+                    f"<b>📂 Kategori Berubah:</b>\n{summary_lines}\n\n"
+                    f"{verdict_html}",
                 )
                 safe_send(card, reply_markup=kb)
                 last_audit_map[nid] = now + 540
@@ -3523,21 +3772,29 @@ def inspect_node_security(node: dict, cpu_streaks: dict, last_audit_map: dict):
     # 6. Anti-Tamper Watchdog (UFW, Fail2Ban, SSH PasswordAuth), Stealth Process & New LISTEN Port (tiap 90d)
     if now - last_audit_map.get(f"v6:{nid}", 0) >= 90:
         last_audit_map[f"v6:{nid}"] = now
-        # 6a. Watchdog
+        # 6a. Watchdog (mendukung mute khusus SSH PasswordAuth: YES per-VPS)
         try:
             wd = manager.get_watchdog_status(node)
-            if wd.get("online") and wd["issues"] and (now - last_watchdog_alert.get(nid, 0) > ALERT_COOLDOWN):
+            ssh_muted = manager.is_ssh_pw_muted(nid)
+            active_issues = [
+                i for i in wd.get("issues", [])
+                if not (ssh_muted and "SSH PasswordAuthentication" in i)
+            ]
+            if wd.get("online") and active_issues and (now - last_watchdog_alert.get(nid, 0) > ALERT_COOLDOWN):
                 heal_notes = []
+                ufw_or_f2b_bad = (wd["ufw"] != "active") or (wd["f2b_active"] != "active")
                 do_fix_ufw_f2b = AUTO_HEAL_WATCHDOG and (wd["ufw"] == "inactive" or wd["f2b_active"] not in ("active", "missing"))
-                do_fix_ssh = AUTO_HARDEN_SSH_KEYONLY and wd["ssh_pw"] == "yes"
+                do_fix_ssh = (not ssh_muted) and AUTO_HARDEN_SSH_KEYONLY and wd["ssh_pw"] == "yes"
                 if do_fix_ufw_f2b or do_fix_ssh:
                     _, heal_notes = manager.heal_watchdog(node, fix_ufw=do_fix_ufw_f2b, fix_f2b=do_fix_ufw_f2b, fix_ssh_pw=do_fix_ssh)
-                issue_str = "\n".join(f"• ⚠️ {esc(i)}" for i in wd["issues"])
+                issue_str = "\n".join(f"• ⚠️ {esc(i)}" for i in active_issues)
                 heal_str = ("\n\n<b>Tindakan Auto-Heal:</b>\n" + "\n".join(heal_notes)) if heal_notes else ""
-                kb = types.InlineKeyboardMarkup(row_width=2)
-                kb.add(types.InlineKeyboardButton("🛠️ Pulihkan UFW/F2B", callback_data=f"sec:wdheal:{nid}"))
-                if wd["ssh_pw"] == "yes":
+                kb = types.InlineKeyboardMarkup(row_width=1)
+                if ufw_or_f2b_bad:
+                    kb.add(types.InlineKeyboardButton("🛠️ Pulihkan UFW/F2B", callback_data=f"sec:wdheal:{nid}"))
+                if wd["ssh_pw"] == "yes" and not ssh_muted:
                     kb.add(types.InlineKeyboardButton("🔒 Matikan Password SSH", callback_data=f"sec:wdssh:{nid}"))
+                    kb.add(types.InlineKeyboardButton("🔕 Matikan Notif SSH PW (VPS Ini)", callback_data=f"sec:wdmute:{nid}"))
                 card = format_card(
                     f"🛡️ [{esc(node['name'])}] ANTI-TAMPER WATCHDOG",
                     f"VPS: {esc(node['name'])} ({esc(node['host'])}) • Perubahan Keamanan Inti!",
@@ -3715,7 +3972,7 @@ def system_monitor_loop():
                     if st.get("online"):
                         tst = get_cached_tat_status(n, force_live=False)
                         summary_lines.append(
-                            f"🟢 <b>{esc(n['name'])}</b> (<code>{esc(n['host'])}</code>) • {tst['badge']}\n"
+                            f"🟢 <b>{esc(n['name'])}</b> (<code>{esc(n['host'])}</code>) • {esc(tst['badge'])}\n"
                             f"   CPU <code>{st['cpu']:.1f}%</code> | RAM <code>{st['ram_pct']:.1f}%</code> | Disk <code>{st['disk_pct']:.1f}%</code> | Up <code>{fmt_uptime(st['uptime_sec'])}</code>"
                         )
                     else:

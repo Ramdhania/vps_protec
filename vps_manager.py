@@ -48,6 +48,25 @@ KNOWN_ATTACKER_IPS = {
     "43.156.140.78",
 }
 
+# Proses SlowDNS/VLESS yang DIKECUALIKAN PERMANEN di SC (tidak pernah di-Auto-Kill / false-positive)
+PERMANENT_SLOWDNS_PROCS = (
+    "dns-vless-serve",
+    "dns-vless-hc-bi",
+    "dns-vless-1ft-b",
+    "dns-vless-bot",
+)
+
+# 7 Port UFW wajib untuk layanan SlowDNS / VLESS / TLS / API Node
+SLOWDNS_REQUIRED_UFW_PORTS = (
+    ("53/udp", "DNS VLESS tunnel"),
+    ("53/tcp", "DNS VLESS TCP fallback"),
+    ("5300/udp", "DNS VLESS alias"),
+    ("5300/tcp", "DNS VLESS alias TCP"),
+    ("80/tcp", "DNS VLESS LetsEncrypt"),
+    ("443/tcp", "DNS VLESS HTTPS/TLS"),
+    ("8089/tcp", "DNS VLESS API"),
+)
+
 KNOWN_MINER_PROCS = {
     "xmrig",
     "minerd",
@@ -106,13 +125,16 @@ def is_protected_system_proc(proc_name: str) -> bool:
 
 
 def proc_matches_whitelist(proc_name: str, whitelist_procs: set) -> bool:
-    """Cocokkan nama proses dengan whitelist (simetris untuk pemotongan 15-char Linux /proc/pid/comm)."""
-    if not proc_name or not whitelist_procs:
+    """Cocokkan nama proses dengan whitelist + permanen SlowDNS (simetris 15-char Linux /proc/pid/comm)."""
+    if not proc_name:
         return False
     p = proc_name.strip().lower()
     if not p or p == "unknown":
         return False
-    for raw in whitelist_procs:
+    combined = set(PERMANENT_SLOWDNS_PROCS)
+    if whitelist_procs:
+        combined.update(whitelist_procs)
+    for raw in combined:
         w = raw.strip().lower()
         if not w:
             continue
@@ -279,6 +301,15 @@ hash_file() {
         echo "MISSING|0"
     fi
 }
+emit_lines() {
+    grp="$1"
+    p="$2"
+    if [ -f "$p" ]; then
+        grep -Ev '^[[:space:]]*(#|$)' "$p" 2>/dev/null | head -n 150 | while IFS= read -r ln; do
+            printf 'L|%s|%s\n' "$grp" "$ln"
+        done
+    fi
+}
 hash_dir_files() {
     d="$1"
     if [ -d "$d" ]; then
@@ -294,6 +325,14 @@ hash_dir_files() {
         echo "MISSING|0"
     fi
 }
+emit_file_hash() {
+    grp="$1"
+    f="$2"
+    if [ -f "$f" ] && [ ! -L "$f" ]; then
+        fh=$(sha256sum "$f" 2>/dev/null | awk '{print $1}')
+        [ -n "$fh" ] && printf 'F|%s|%s|%s\n' "$grp" "$f" "$fh"
+    fi
+}
 echo "root_authorized_keys=$(hash_file /root/.ssh/authorized_keys)"
 echo "etc_passwd=$(hash_file /etc/passwd)"
 echo "etc_crontab=$(hash_file /etc/crontab)"
@@ -305,7 +344,6 @@ else
     cron_c=$(printf '%s\\n' "$cron_out" | grep -Ev '^[[:space:]]*(#|$)' | wc -l)
 fi
 echo "root_crontab=${cron_h}|${cron_c}"
-# Perluasan Persistence Audit v6.0
 sshd_h=$( ( [ -f /etc/ssh/sshd_config ] && sha256sum /etc/ssh/sshd_config 2>/dev/null; [ -d /etc/ssh/sshd_config.d ] && find /etc/ssh/sshd_config.d -maxdepth 1 -type f 2>/dev/null | LC_ALL=C sort | while IFS= read -r f; do sha256sum "$f" 2>/dev/null; done ) | sha256sum | awk '{print $1}' )
 sshd_c=$( [ -d /etc/ssh/sshd_config.d ] && find /etc/ssh/sshd_config.d -maxdepth 1 -type f 2>/dev/null | wc -l || echo 0 )
 echo "sshd_config_d=${sshd_h}|${sshd_c}"
@@ -321,6 +359,38 @@ echo "cron_d=$(hash_dir_files /etc/cron.d)"
 sudo_h=$( ( [ -f /etc/sudoers ] && sha256sum /etc/sudoers 2>/dev/null; [ -d /etc/sudoers.d ] && find /etc/sudoers.d -maxdepth 1 -type f 2>/dev/null | LC_ALL=C sort | while IFS= read -r f; do sha256sum "$f" 2>/dev/null; done ) | sha256sum | awk '{print $1}' )
 sudo_c=$( [ -d /etc/sudoers.d ] && find /etc/sudoers.d -maxdepth 1 -type f 2>/dev/null | wc -l || echo 0 )
 echo "sudoers=${sudo_h}|${sudo_c}"
+
+# Detail per-baris & per-file untuk analisa diff dan status keamanan (v6.3)
+emit_lines root_authorized_keys /root/.ssh/authorized_keys
+emit_lines etc_passwd /etc/passwd
+emit_lines etc_crontab /etc/crontab
+if [ -n "$cron_out" ]; then
+    printf '%s\n' "$cron_out" | grep -Ev '^[[:space:]]*(#|$)' | head -n 100 | while IFS= read -r ln; do
+        printf 'L|root_crontab|%s\n' "$ln"
+    done
+fi
+emit_file_hash sshd_config_d /etc/ssh/sshd_config
+if [ -d /etc/ssh/sshd_config.d ]; then
+    find /etc/ssh/sshd_config.d -maxdepth 1 -type f 2>/dev/null | LC_ALL=C sort | while IFS= read -r f; do
+        emit_file_hash sshd_config_d "$f"
+    done
+fi
+if [ -n "$sysd_list" ]; then
+    printf '%s\n' "$sysd_list" | while IFS= read -r f; do
+        emit_file_hash systemd_units "$f"
+    done
+fi
+if [ -d /etc/cron.d ]; then
+    find /etc/cron.d -maxdepth 1 -type f 2>/dev/null | LC_ALL=C sort | while IFS= read -r f; do
+        emit_file_hash cron_d "$f"
+    done
+fi
+emit_file_hash sudoers /etc/sudoers
+if [ -d /etc/sudoers.d ]; then
+    find /etc/sudoers.d -maxdepth 1 -type f 2>/dev/null | LC_ALL=C sort | while IFS= read -r f; do
+        emit_file_hash sudoers "$f"
+    done
+fi
 """
 
 TAT_STATUS_SCRIPT = r"""
@@ -672,6 +742,33 @@ echo "UA_ACTIVE=$ua_active"
 echo "TOTAL_UPG=$total_upg"
 echo "SEC_UPG=$sec_upg"
 echo "REBOOT_REQ=$reboot_req"
+"""
+
+
+
+SLOWDNS_DIAG_SCRIPT = r"""
+LC_ALL=C
+if command -v ufw >/dev/null 2>&1; then
+    ufw_raw=$(ufw status 2>/dev/null || true)
+    ufw_first=$(printf '%s\n' "$ufw_raw" | head -n 1)
+    case "$ufw_first" in
+        *inactive*) echo "UFW_STATUS=inactive" ;;
+        *active*) echo "UFW_STATUS=active" ;;
+        *) echo "UFW_STATUS=unknown" ;;
+    esac
+    printf '%s\n' "$ufw_raw" | while IFS= read -r ln; do
+        printf 'UFW_LINE|%s\n' "$ln"
+    done
+else
+    echo "UFW_STATUS=missing"
+fi
+for svc in dns-vless-server dns-vless-hc dns-vless-1ft dns-vless-bot; do
+    if systemctl list-unit-files 2>/dev/null | grep -q "^${svc}\.service"; then
+        st=$(systemctl is-active "$svc" 2>/dev/null | head -n 1 || true)
+        [ -z "$st" ] && st="inactive"
+        echo "SVC|${svc}|${st}"
+    fi
+done
 """
 
 
@@ -1052,6 +1149,7 @@ class MultiVPSManager:
         self.ports_file = os.path.join(base_dir, "ports_baseline.json")
         self.panic_file = os.path.join(base_dir, "panic_state.json")
         self.auth_keys_file = os.path.join(base_dir, "auth_keys_whitelist.json")
+        self.watchdog_prefs_file = os.path.join(base_dir, "watchdog_prefs.json")
         self._lock = threading.Lock()
         self._remote_nodes = self.vault.load()
         self._active_node_id = "local"
@@ -1809,7 +1907,7 @@ class MultiVPSManager:
             _, out = self.run_cmd(node, TAT_KILL_MASK_SCRIPT, timeout=12)
             st = self.get_tat_status(node)
             if not st["is_active"] and st["is_masked"]:
-                return True, f"<code>tat_agent</code> berhasil <b>dimatikan, dinonaktifkan, & di-mask</b> di <b>{_esc(node['name'])}</b>."
+                return True, f"<code>tat_agent</code> berhasil <b>dimatikan, dinonaktifkan, &amp; di-mask</b> di <b>{_esc(node['name'])}</b>."
             if not st["is_active"]:
                 return True, f"<code>tat_agent</code> sudah berhenti di <b>{_esc(node['name'])}</b> (status: <code>{_esc(st['enabled_str'])}</code>)."
             return False, f"<code>tat_agent</code> masih terdeteksi berjalan ({_esc(out.strip())})."
@@ -2017,51 +2115,58 @@ class MultiVPSManager:
                     try:
                         with open(path, "r", encoding="utf-8", errors="ignore") as f:
                             data = f.read()
+                        active_lines = [l.strip() for l in data.splitlines() if l.strip() and not l.strip().startswith("#")]
                         snap[key] = {
                             "hash": hashlib.sha256(data.encode("utf-8", errors="ignore")).hexdigest(),
-                            "lines": len([l for l in data.splitlines() if l.strip() and not l.strip().startswith("#")]),
+                            "lines": len(active_lines),
+                            "entries": active_lines[:150],
                         }
                     except Exception:
-                        snap[key] = {"hash": "ERROR", "lines": 0}
+                        snap[key] = {"hash": "ERROR", "lines": 0, "entries": []}
                 else:
-                    snap[key] = {"hash": "MISSING", "lines": 0}
+                    snap[key] = {"hash": "MISSING", "lines": 0, "entries": []}
 
             try:
                 res = subprocess.run(["crontab", "-l"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
                 cron_text = res.stdout if res.returncode == 0 else ""
             except FileNotFoundError:
                 cron_text = ""
+            cron_lines = [l.strip() for l in cron_text.splitlines() if l.strip() and not l.strip().startswith("#")]
             snap["root_crontab"] = {
                 "hash": hashlib.sha256(cron_text.encode("utf-8", errors="ignore")).hexdigest(),
-                "lines": len([l for l in cron_text.splitlines() if l.strip() and not l.strip().startswith("#")]),
+                "lines": len(cron_lines),
+                "entries": cron_lines[:100],
             }
 
-            # Perluasan Persistence Audit v6.0 (sshd_config.d, systemd_units, cron.d, sudoers)
-            def _hash_paths(paths: list) -> str:
+            def _hash_paths_with_map(paths: list) -> tuple[str, dict]:
                 h = hashlib.sha256()
+                fmap = {}
                 for fp in sorted(paths):
-                    if os.path.isfile(fp):
+                    if os.path.isfile(fp) and not os.path.islink(fp):
                         try:
                             with open(fp, "rb") as rf:
                                 fh = hashlib.sha256(rf.read()).hexdigest()
                             h.update(f"{fh}  {fp}\n".encode("utf-8"))
+                            fmap[fp] = fh
                         except Exception:
                             h.update(f"ERR  {fp}\n".encode("utf-8"))
-                return h.hexdigest()
+                            fmap[fp] = "ERR"
+                return h.hexdigest(), fmap
 
             sshd_files = []
-            if os.path.isfile("/etc/ssh/sshd_config"):
+            if os.path.isfile("/etc/ssh/sshd_config") and not os.path.islink("/etc/ssh/sshd_config"):
                 sshd_files.append("/etc/ssh/sshd_config")
             sshd_d_count = 0
             if os.path.isdir("/etc/ssh/sshd_config.d"):
                 d_entries = [
                     os.path.join("/etc/ssh/sshd_config.d", fn)
                     for fn in os.listdir("/etc/ssh/sshd_config.d")
-                    if os.path.isfile(os.path.join("/etc/ssh/sshd_config.d", fn))
+                    if os.path.isfile(os.path.join("/etc/ssh/sshd_config.d", fn)) and not os.path.islink(os.path.join("/etc/ssh/sshd_config.d", fn))
                 ]
                 sshd_d_count = len(d_entries)
                 sshd_files.extend(d_entries)
-            snap["sshd_config_d"] = {"hash": _hash_paths(sshd_files) if sshd_files else "MISSING", "lines": sshd_d_count}
+            h_sshd, m_sshd = _hash_paths_with_map(sshd_files)
+            snap["sshd_config_d"] = {"hash": h_sshd if sshd_files else "MISSING", "lines": sshd_d_count, "files": m_sshd}
 
             sysd_files = []
             if os.path.isdir("/etc/systemd/system"):
@@ -2069,39 +2174,406 @@ class MultiVPSManager:
                     fp = os.path.join("/etc/systemd/system", fn)
                     if (fn.endswith(".service") or fn.endswith(".timer")) and os.path.isfile(fp) and not os.path.islink(fp):
                         sysd_files.append(fp)
-            snap["systemd_units"] = {"hash": _hash_paths(sysd_files) if sysd_files else "EMPTY", "lines": len(sysd_files)}
+            h_sysd, m_sysd = _hash_paths_with_map(sysd_files)
+            snap["systemd_units"] = {"hash": h_sysd if sysd_files else "EMPTY", "lines": len(sysd_files), "files": m_sysd}
 
             crond_files = []
             if os.path.isdir("/etc/cron.d"):
                 for fn in os.listdir("/etc/cron.d"):
                     fp = os.path.join("/etc/cron.d", fn)
-                    if os.path.isfile(fp):
+                    if os.path.isfile(fp) and not os.path.islink(fp):
                         crond_files.append(fp)
-            snap["cron_d"] = {"hash": _hash_paths(crond_files) if crond_files else "EMPTY", "lines": len(crond_files)}
+            h_crond, m_crond = _hash_paths_with_map(crond_files)
+            snap["cron_d"] = {"hash": h_crond if crond_files else "EMPTY", "lines": len(crond_files), "files": m_crond}
 
             sudo_files = []
-            if os.path.isfile("/etc/sudoers"):
+            if os.path.isfile("/etc/sudoers") and not os.path.islink("/etc/sudoers"):
                 sudo_files.append("/etc/sudoers")
             sudo_d_count = 0
             if os.path.isdir("/etc/sudoers.d"):
                 sd_entries = [
                     os.path.join("/etc/sudoers.d", fn)
                     for fn in os.listdir("/etc/sudoers.d")
-                    if os.path.isfile(os.path.join("/etc/sudoers.d", fn))
+                    if os.path.isfile(os.path.join("/etc/sudoers.d", fn)) and not os.path.islink(os.path.join("/etc/sudoers.d", fn))
                 ]
                 sudo_d_count = len(sd_entries)
                 sudo_files.extend(sd_entries)
-            snap["sudoers"] = {"hash": _hash_paths(sudo_files) if sudo_files else "MISSING", "lines": sudo_d_count}
+            h_sudo, m_sudo = _hash_paths_with_map(sudo_files)
+            snap["sudoers"] = {"hash": h_sudo if sudo_files else "MISSING", "lines": sudo_d_count, "files": m_sudo}
             return snap
 
-        _, out = self.run_cmd(node, REMOTE_AUDIT_SCRIPT, timeout=10)
+        _, out = self.run_cmd(node, REMOTE_AUDIT_SCRIPT, timeout=14)
         snap = {}
+        entries_map = defaultdict(list)
+        files_map = defaultdict(dict)
         for line in out.splitlines():
-            if "=" in line and "|" in line:
+            if line.startswith("L|"):
+                parts = line.split("|", 2)
+                if len(parts) == 3 and parts[2].strip():
+                    entries_map[parts[1].strip()].append(parts[2].strip())
+            elif line.startswith("F|"):
+                parts = line.split("|", 3)
+                if len(parts) == 4:
+                    files_map[parts[1].strip()][parts[2].strip()] = parts[3].strip()
+            elif "=" in line and "|" in line:
                 k, val = line.split("=", 1)
                 h, c = val.split("|", 1)
                 snap[k.strip()] = {"hash": h.strip(), "lines": _safe_int(c.strip(), 0)}
+
+        for k in ("root_authorized_keys", "etc_passwd", "etc_crontab", "root_crontab"):
+            if k in snap:
+                snap[k]["entries"] = entries_map.get(k, [])[:150]
+        for k in ("sshd_config_d", "systemd_units", "cron_d", "sudoers"):
+            if k in snap:
+                snap[k]["files"] = files_map.get(k, {})
         return snap
+
+    def _read_file_preview(self, node: dict, filepath: str, max_lines: int = 30) -> str:
+        """Membaca potongan isi file (maks 30 baris) untuk analisa perubahan keamanan."""
+        if not filepath or not filepath.startswith("/"):
+            return ""
+        if node["type"] == "local":
+            if not os.path.isfile(filepath):
+                return ""
+            try:
+                with open(filepath, "r", encoding="utf-8", errors="ignore") as f:
+                    lines = []
+                    for _ in range(max_lines):
+                        ln = f.readline()
+                        if not ln:
+                            break
+                        lines.append(ln)
+                    return "".join(lines)
+            except Exception:
+                return ""
+        try:
+            _, out = self.run_cmd(node, f"head -n {int(max_lines)} {shlex.quote(filepath)} 2>/dev/null || true", timeout=8)
+            return out
+        except Exception:
+            return ""
+
+    def _get_recent_dir_files(self, node: dict, category: str, limit: int = 2) -> list:
+        """Fallback jika baseline lama (v6.2) belum punya peta file: cari file paling baru diubah di kategori tsb."""
+        dir_map = {
+            "sshd_config_d": "/etc/ssh/sshd_config.d",
+            "systemd_units": "/etc/systemd/system",
+            "cron_d": "/etc/cron.d",
+            "sudoers": "/etc/sudoers.d",
+        }
+        target_dir = dir_map.get(category)
+        if not target_dir:
+            return []
+        if node["type"] == "local":
+            if not os.path.isdir(target_dir):
+                return []
+            cands = []
+            for fn in os.listdir(target_dir):
+                fp = os.path.join(target_dir, fn)
+                if not os.path.isfile(fp) or os.path.islink(fp):
+                    continue
+                if category == "systemd_units" and not (fn.endswith(".service") or fn.endswith(".timer")):
+                    continue
+                try:
+                    cands.append((os.path.getmtime(fp), fp))
+                except OSError:
+                    continue
+            cands.sort(reverse=True)
+            return [fp for _, fp in cands[:limit]]
+        try:
+            if category == "systemd_units":
+                cmd = f"ls -1t {shlex.quote(target_dir)}/*.service {shlex.quote(target_dir)}/*.timer 2>/dev/null | head -n {int(limit)}"
+            else:
+                cmd = f"ls -1t {shlex.quote(target_dir)}/* 2>/dev/null | head -n {int(limit)}"
+            _, out = self.run_cmd(node, cmd, timeout=8)
+            return [l.strip() for l in out.splitlines() if l.strip().startswith("/")]
+        except Exception:
+            return []
+
+    @staticmethod
+    def _assess_file_content(category: str, filepath: str, change_kind: str, content: str) -> dict:
+        """
+        Menganalisa 1 file yang berubah (ditambah/dimodifikasi/dihapus) dan memberi vonis:
+        level: 'safe' (🟢 AMAN), 'warn' (🟡 PERLU DIPERIKSA), 'danger' (🔴 BERBAHAYA)
+        """
+        fname = os.path.basename(filepath)
+        low = (content or "").lower()
+        active_lines = [l.strip() for l in (content or "").splitlines() if l.strip() and not l.strip().startswith("#")]
+        summary_lines = "; ".join(active_lines[:3])[:140]
+
+        danger_re = re.compile(
+            r"(dj-fleet|00-000-dj|svc-cache|/opt/\.cache-svc|/tmp/|/var/tmp/|/dev/shm/|xmrig|kdevtmpfsi|kinsing|cache-sync|stratum\+tcp|43\.128\.92\.200|43\.156\.140\.78|(?:curl|wget)[^|\n]*\|\s*(?:sh|bash)|base64\s+-d)",
+            re.IGNORECASE,
+        )
+
+        # 1. File dihapus
+        if change_kind == "removed":
+            if any(b in fname.lower() for b in ("00-000-dj", "dj-", "cache-svc")):
+                return {
+                    "level": "safe",
+                    "badge": "🟢 AMAN",
+                    "title": f"File backdoor dihapus: {fname}",
+                    "reason": "File mencurigakan/backdoor berhasil dibersihkan.",
+                }
+            return {
+                "level": "warn",
+                "badge": "🟡 PERLU DIPERIKSA",
+                "title": f"File dihapus: {filepath}",
+                "reason": "Pastikan penghapusan file konfigurasi ini dilakukan oleh Anda.",
+            }
+
+        # 2. Pola malware/backdoor eksplisit -> BERBAHAYA
+        m_bad = danger_re.search(fname + "\n" + (content or ""))
+        if m_bad:
+            return {
+                "level": "danger",
+                "badge": "🔴 BERBAHAYA",
+                "title": f"{'File baru' if change_kind == 'added' else 'Dimodifikasi'}: {fname}",
+                "reason": f"Indikasi backdoor/malware ({m_bad.group(0)})! Isi: {summary_lines or '-'}",
+            }
+
+        # 3. Kategori sshd_config_d
+        if category == "sshd_config_d":
+            if re.search(r"^\s*(passwordauthentication|permitrootlogin)\s+yes\b", content or "", re.IGNORECASE | re.MULTILINE):
+                return {
+                    "level": "danger",
+                    "badge": "🔴 BERBAHAYA",
+                    "title": f"{'File baru' if change_kind == 'added' else 'Dimodifikasi'}: {fname}",
+                    "reason": f"Membuka login Password/Root SSH! Isi: {summary_lines}",
+                }
+            if re.search(r"^\s*authorizedkeysfile\s+.*(?:/\.|/tmp|/opt)", content or "", re.IGNORECASE | re.MULTILINE):
+                return {
+                    "level": "danger",
+                    "badge": "🔴 BERBAHAYA",
+                    "title": f"{'File baru' if change_kind == 'added' else 'Dimodifikasi'}: {fname}",
+                    "reason": f"Mengalihkan AuthorizedKeysFile ke folder mencurigakan! Isi: {summary_lines}",
+                }
+            if fname == "00-00-vpsguard.conf" and "passwordauthentication no" in low:
+                return {
+                    "level": "safe",
+                    "badge": "🟢 AMAN",
+                    "title": f"File hardening VPS Guard: {fname}",
+                    "reason": "Dibuat otomatis oleh bot untuk mematikan login Password SSH (Key-Only).",
+                }
+            return {
+                "level": "warn",
+                "badge": "🟡 PERLU DIPERIKSA",
+                "title": f"{'File baru' if change_kind == 'added' else 'Dimodifikasi'}: {fname}",
+                "reason": f"Konfigurasi SSH berubah ({summary_lines or 'kosong'}). Pastikan ini tindakan Anda.",
+            }
+
+        # 4. Kategori systemd_units
+        if category == "systemd_units":
+            exec_lines = [l for l in active_lines if l.lower().startswith("execstart")]
+            exec_hint = exec_lines[0][:110] if exec_lines else (summary_lines[:110] or "-")
+            if fname in ("vps-guard.service", "vps-security-guard.service", "vps-security-guard.timer"):
+                if (not exec_lines) or all("/opt/vps-guard/" in el for el in exec_lines):
+                    return {
+                        "level": "safe",
+                        "badge": "🟢 AMAN",
+                        "title": f"Service resmi bot: {fname}",
+                        "reason": "Diperbarui otomatis saat install/update VPS Guard Bot.",
+                    }
+                return {
+                    "level": "danger",
+                    "badge": "🔴 BERBAHAYA",
+                    "title": f"Service bot dimodifikasi tidak wajar: {fname}",
+                    "reason": f"ExecStart mengarah ke luar /opt/vps-guard: {exec_hint}",
+                }
+            return {
+                "level": "warn",
+                "badge": "🟡 PERLU DIPERIKSA",
+                "title": f"{'Unit baru' if change_kind == 'added' else 'Unit diubah'}: {fname}",
+                "reason": f"Periksa apakah Anda baru install/update layanan ini ({exec_hint}).",
+            }
+
+        # 5. Kategori sudoers
+        if category == "sudoers":
+            if "nopasswd" in low and "all" in low:
+                return {
+                    "level": "danger",
+                    "badge": "🔴 BERBAHAYA",
+                    "title": f"{'File baru' if change_kind == 'added' else 'Dimodifikasi'}: {fname}",
+                    "reason": f"Memberi akses root NOPASSWD: ALL ({summary_lines})",
+                }
+            return {
+                "level": "warn",
+                "badge": "🟡 PERLU DIPERIKSA",
+                "title": f"{'File baru' if change_kind == 'added' else 'Dimodifikasi'}: {fname}",
+                "reason": f"Aturan sudo berubah ({summary_lines or '-'}).",
+            }
+
+        # 6. Kategori cron_d
+        return {
+            "level": "warn",
+            "badge": "🟡 PERLU DIPERIKSA",
+            "title": f"{'Cron baru' if change_kind == 'added' else 'Cron diubah'}: {fname}",
+            "reason": f"Jadwal cron berubah ({summary_lines or '-'}). Pastikan sah.",
+        }
+
+    @staticmethod
+    def _assess_line_diff(category: str, added_lines: list, removed_lines: list) -> list:
+        findings = []
+        danger_re = re.compile(
+            r"(dj-fleet|svc-cache|/opt/\.cache-svc|/tmp/|/dev/shm/|xmrig|kdevtmpfsi|kinsing|cache-sync|stratum\+tcp|43\.128\.92\.200|43\.156\.140\.78|(?:curl|wget)[^|\n]*\|\s*(?:sh|bash)|base64\s+-d)",
+            re.IGNORECASE,
+        )
+
+        for ln in added_lines[:5]:
+            short = ln[:100]
+            if danger_re.search(ln):
+                findings.append({
+                    "level": "danger",
+                    "badge": "🔴 BERBAHAYA",
+                    "title": f"Baris mencurigakan ditambah di {category}",
+                    "reason": f"Indikasi backdoor/malware: {short}",
+                })
+            elif category == "root_authorized_keys":
+                findings.append({
+                    "level": "danger",
+                    "badge": "🔴 WASPADA (SSH KEY BARU)",
+                    "title": f"SSH Key baru ditambah: {MultiVPSManager.describe_ssh_key(ln)}",
+                    "reason": "Jika bukan key Anda sendiri, segera hapus atau jalankan Auto-Heal SSH Keys!",
+                })
+            elif category == "etc_passwd":
+                parts = ln.split(":")
+                uname = parts[0] if parts else "?"
+                uid = parts[2] if len(parts) > 2 else "?"
+                shell = parts[6] if len(parts) > 6 else ""
+                if uid == "0":
+                    findings.append({
+                        "level": "danger",
+                        "badge": "🔴 BERBAHAYA",
+                        "title": f"User baru berhak ROOT (UID 0): {uname}",
+                        "reason": f"Akun backdoor UID 0 terdeteksi ({short})!",
+                    })
+                elif shell and not any(s in shell for s in ("nologin", "false")):
+                    findings.append({
+                        "level": "warn",
+                        "badge": "🟡 PERLU DIPERIKSA",
+                        "title": f"User login baru ditambah: {uname} (UID {uid})",
+                        "reason": f"Shell aktif: {shell}. Pastikan Anda yang membuat user ini.",
+                    })
+                else:
+                    findings.append({
+                        "level": "safe",
+                        "badge": "🟢 AMAN",
+                        "title": f"User sistem baru: {uname} (nologin)",
+                        "reason": "Biasanya dibuat otomatis saat install paket baru (mis. fail2ban/nginx).",
+                    })
+            else:
+                findings.append({
+                    "level": "warn",
+                    "badge": "🟡 PERLU DIPERIKSA",
+                    "title": f"Baris baru di {category}",
+                    "reason": f"+ {short}",
+                })
+
+        for ln in removed_lines[:3]:
+            if danger_re.search(ln):
+                findings.append({
+                    "level": "safe",
+                    "badge": "🟢 AMAN",
+                    "title": f"Baris berbahaya dihapus dari {category}",
+                    "reason": "Artefak mencurigakan telah dibersihkan.",
+                })
+            elif category == "root_authorized_keys":
+                findings.append({
+                    "level": "warn",
+                    "badge": "🟡 PERLU DIPERIKSA",
+                    "title": f"SSH Key dihapus: {MultiVPSManager.describe_ssh_key(ln)}",
+                    "reason": "Pastikan penghapusan SSH key ini dilakukan oleh Anda.",
+                })
+            else:
+                findings.append({
+                    "level": "warn",
+                    "badge": "🟡 PERLU DIPERIKSA",
+                    "title": f"Baris dihapus dari {category}",
+                    "reason": f"- {ln[:100]}",
+                })
+
+        return findings
+
+    def analyze_audit_changes(self, node: dict, changes: list, baseline: dict, current: dict) -> dict:
+        """
+        Menghasilkan ringkasan rinci APA yang berubah dan vonis apakah AMAN / PERLU DIPERIKSA / BERBAHAYA.
+        """
+        findings = []
+        for cat, old_l, new_l in changes:
+            base_val = baseline.get(cat, {})
+            cur_val = current.get(cat, {})
+
+            if cat in ("root_authorized_keys", "etc_passwd", "etc_crontab", "root_crontab"):
+                if "entries" in base_val and "entries" in cur_val:
+                    b_set = set(base_val["entries"])
+                    c_set = set(cur_val["entries"])
+                    added = [x for x in cur_val["entries"] if x not in b_set]
+                    removed = [x for x in base_val["entries"] if x not in c_set]
+                    cat_findings = self._assess_line_diff(cat, added, removed)
+                    if cat_findings:
+                        findings.extend(cat_findings)
+                    else:
+                        findings.append({
+                            "level": "safe",
+                            "badge": "🟢 AMAN",
+                            "title": f"Format/komentar berubah di {cat}",
+                            "reason": f"Baris aktif tetap sama ({old_l} → {new_l}), hanya komentar/spasi berubah.",
+                        })
+                else:
+                    findings.append({
+                        "level": "warn",
+                        "badge": "🟡 PERLU DIPERIKSA",
+                        "title": f"{cat} berubah ({old_l} → {new_l} baris)",
+                        "reason": "Baseline versi lama belum menyimpan isi baris. Setelah Reset Baseline, diff detail otomatis aktif.",
+                    })
+            else:
+                b_files = base_val.get("files")
+                c_files = cur_val.get("files", {})
+                if isinstance(b_files, dict):
+                    added_f = sorted(p for p in c_files if p not in b_files)
+                    removed_f = sorted(p for p in b_files if p not in c_files)
+                    mod_f = sorted(p for p in c_files if p in b_files and c_files[p] != b_files[p])
+
+                    for fp in added_f[:4]:
+                        preview = self._read_file_preview(node, fp)
+                        findings.append(self._assess_file_content(cat, fp, "added", preview))
+                    for fp in mod_f[:4]:
+                        preview = self._read_file_preview(node, fp)
+                        findings.append(self._assess_file_content(cat, fp, "modified", preview))
+                    for fp in removed_f[:3]:
+                        findings.append(self._assess_file_content(cat, fp, "removed", ""))
+                else:
+                    # Fallback cerdas untuk baseline lama (v6.2) yang belum punya peta file:
+                    # periksa 2 file yang paling terakhir dimodifikasi di direktori kategori tersebut!
+                    recent = self._get_recent_dir_files(node, cat, limit=2)
+                    if recent:
+                        for fp in recent:
+                            preview = self._read_file_preview(node, fp)
+                            kind = "added" if new_l > old_l else "modified"
+                            findings.append(self._assess_file_content(cat, fp, kind, preview))
+                    else:
+                        findings.append({
+                            "level": "warn",
+                            "badge": "🟡 PERLU DIPERIKSA",
+                            "title": f"{cat} berubah ({old_l} → {new_l} file)",
+                            "reason": "Baseline lama belum mencatat nama file. Klik Reset Baseline setelah verifikasi agar diff detail aktif.",
+                        })
+
+        levels = [f["level"] for f in findings]
+        if "danger" in levels:
+            overall_level = "danger"
+            overall_verdict = "🔴 BERBAHAYA — Terdeteksi indikasi backdoor/perubahan berisiko! JANGAN Reset Baseline sebelum diperiksa & dibersihkan."
+        elif "warn" in levels or not findings:
+            overall_level = "warn"
+            overall_verdict = "🟡 PERLU DIPERIKSA — Tidak ditemukan pola malware, namun pastikan perubahan di atas memang dilakukan oleh Anda."
+        else:
+            overall_level = "safe"
+            overall_verdict = "🟢 AMAN — Seluruh perubahan berasal dari komponen resmi VPS Guard Bot / sistem normal. Anda aman klik Reset Baseline."
+
+        return {
+            "overall_level": overall_level,
+            "overall_verdict": overall_verdict,
+            "findings": findings,
+        }
 
     def check_audit(self, node: dict) -> tuple[list, dict]:
         nid = node["id"]
@@ -2117,22 +2589,80 @@ class MultiVPSManager:
         migrated = False
         for k, cur_val in current.items():
             if k not in baseline:
-                # Migrasi mulus saat upgrade (mis. kunci audit baru v6.0) tanpa false-positive
                 baseline[k] = cur_val
                 migrated = True
                 continue
             base_val = baseline[k]
             if base_val.get("hash") != cur_val.get("hash"):
                 changes.append((k, base_val.get("lines", 0), cur_val.get("lines", 0)))
+            else:
+                # Silent backfill peta files/entries pada baseline lama yang hash-nya masih cocok
+                if ("files" in cur_val and "files" not in base_val) or ("entries" in cur_val and "entries" not in base_val):
+                    baseline[k] = cur_val
+                    migrated = True
         if migrated:
             all_base[nid] = baseline
             self._save_all_audit_baselines(all_base)
         return changes, current
 
+    def check_audit_detailed(self, node: dict) -> tuple[list, dict, dict]:
+        nid = node["id"]
+        all_base = self._load_all_audit_baselines()
+        old_baseline = dict(all_base.get(nid, {}))
+        changes, current = self.check_audit(node)
+        if not changes:
+            return [], current, {"overall_level": "safe", "overall_verdict": "🟢 AMAN — Tidak ada perubahan file sensitif.", "findings": []}
+        analysis = self.analyze_audit_changes(node, changes, old_baseline, current)
+        return changes, current, analysis
+
     def reset_audit_baseline(self, node: dict):
         all_base = self._load_all_audit_baselines()
         all_base[node["id"]] = self.collect_audit_snapshot(node)
         self._save_all_audit_baselines(all_base)
+
+    # -------------------------------------------------------------------------
+    # PER-VPS WATCHDOG MUTE PREFERENCES (Khusus Notif SSH PasswordAuth: YES)
+    # -------------------------------------------------------------------------
+    def _load_watchdog_prefs(self) -> dict:
+        if os.path.exists(self.watchdog_prefs_file):
+            try:
+                with open(self.watchdog_prefs_file, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                return data if isinstance(data, dict) else {}
+            except Exception:
+                pass
+        return {}
+
+    def _save_watchdog_prefs(self, data: dict):
+        try:
+            with open(self.watchdog_prefs_file, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2)
+        except Exception as e:
+            logger.error(f"Gagal menyimpan watchdog_prefs.json: {e}")
+
+    def is_ssh_pw_muted(self, node_id: str) -> bool:
+        with self._lock:
+            prefs = self._load_watchdog_prefs()
+            return bool(prefs.get(node_id, {}).get("mute_ssh_pw", False))
+
+    def set_ssh_pw_muted(self, node_id: str, muted: bool) -> bool:
+        with self._lock:
+            prefs = self._load_watchdog_prefs()
+            entry = prefs.get(node_id, {})
+            entry["mute_ssh_pw"] = bool(muted)
+            prefs[node_id] = entry
+            self._save_watchdog_prefs(prefs)
+            return bool(muted)
+
+    def toggle_ssh_pw_muted(self, node_id: str) -> bool:
+        with self._lock:
+            prefs = self._load_watchdog_prefs()
+            entry = prefs.get(node_id, {})
+            new_val = not bool(entry.get("mute_ssh_pw", False))
+            entry["mute_ssh_pw"] = new_val
+            prefs[node_id] = entry
+            self._save_watchdog_prefs(prefs)
+            return new_val
 
     def poll_remote_fail2ban(self, node: dict) -> list:
         if node["type"] == "local":
@@ -2165,7 +2695,7 @@ class MultiVPSManager:
                 if line.startswith("KILLED="):
                     killed = line.split("=", 1)[1].strip()
             if killed:
-                return True, f"Cloud agent dimatikan & di-mask di <b>{_esc(node['name'])}</b>:\n<code>{_esc(killed)}</code>"
+                return True, f"Cloud agent dimatikan &amp; di-mask di <b>{_esc(node['name'])}</b>:\n<code>{_esc(killed)}</code>"
             return True, f"Tidak ada cloud remote-exec agent aktif di <b>{_esc(node['name'])}</b>."
         except Exception as e:
             return False, _esc(e)
@@ -2250,7 +2780,7 @@ class MultiVPSManager:
             cmd = "systemctl unmask fail2ban 2>/dev/null || true; systemctl enable fail2ban 2>/dev/null || true; systemctl restart fail2ban"
             rc, out = self.run_cmd(node, cmd, timeout=12)
             if rc == 0:
-                actions.append("✅ Fail2Ban berhasil di-unmask & dijalankan kembali.")
+                actions.append("✅ Fail2Ban berhasil di-unmask &amp; dijalankan kembali.")
             else:
                 actions.append(f"⚠️ Gagal menyalakan Fail2Ban: <code>{_esc(out.strip()[:120])}</code>")
 
@@ -2265,7 +2795,7 @@ class MultiVPSManager:
                 )
                 rc, out = self.run_cmd(node, cmd, timeout=12)
                 if rc == 0:
-                    actions.append("🔒 SSH <code>PasswordAuthentication no</code> berhasil dipulihkan & diterapkan.")
+                    actions.append("🔒 SSH <code>PasswordAuthentication no</code> berhasil dipulihkan &amp; diterapkan.")
                 else:
                     actions.append(f"⚠️ Gagal hardening SSH: <code>{_esc(out.strip()[:120])}</code>")
 
@@ -2572,6 +3102,7 @@ class MultiVPSManager:
             "panic_state.json",
             "auth_keys_whitelist.json",
             "backup_state.json",
+            "watchdog_prefs.json",
         ]
         packed_list = []
         with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
@@ -2587,7 +3118,7 @@ class MultiVPSManager:
                 packed_list.append("ufw_rules_local.txt")
             except Exception:
                 pass
-            zf.writestr("manifest.json", json.dumps({"version": "v6.1", "created_at": int(time.time()), "files": packed_list}, indent=2))
+            zf.writestr("manifest.json", json.dumps({"version": "v6.5", "created_at": int(time.time()), "files": packed_list}, indent=2))
 
         backup_key = Fernet.generate_key()
         encrypted_bytes = Fernet(backup_key).encrypt(buf.getvalue())
@@ -2603,7 +3134,7 @@ class MultiVPSManager:
             _, out = self.run_cmd(node, CLOUD_INIT_MASK_SCRIPT, timeout=15)
             st = self.get_tat_status(node)
             if not st.get("cloud_init_unmasked"):
-                return True, f"<code>cloud-init</code> berhasil di-mask & dinonaktifkan (<code>/etc/cloud/cloud-init.disabled</code>) di <b>{_esc(node['name'])}</b>."
+                return True, f"<code>cloud-init</code> berhasil di-mask &amp; dinonaktifkan (<code>/etc/cloud/cloud-init.disabled</code>) di <b>{_esc(node['name'])}</b>."
             return False, f"Sebagian unit cloud-init masih terdeteksi aktif ({_esc(out.strip())})."
         except Exception as e:
             return False, _esc(e)
@@ -2797,3 +3328,128 @@ class MultiVPSManager:
         except Exception as e:
             logger.debug(f"check_git_update_available error: {e}")
             return False, local_sha, ""
+
+    # -------------------------------------------------------------------------
+    # v6.4: DIAGNOSA SLOWDNS (UFW 5 PORT + WHITELIST PERMANEN + SERVICE) & 1-KLIK FIX
+    # -------------------------------------------------------------------------
+    @staticmethod
+    def _parse_ufw_allowed_ports(ufw_lines: list) -> set:
+        """
+        Mengekstrak port yang berstatus ALLOW / ALLOW IN dari output `ufw status`.
+        - Port publik (53, 5300, 80, 443): harus ALLOW dari `Anywhere`.
+        - Port API Node (8089/tcp): valid baik ALLOW dari `Anywhere` maupun terbatas IP Master tertentu.
+        """
+        allowed = set()
+        for raw in ufw_lines:
+            line = raw.strip()
+            if not line or line.startswith(("Status:", "To", "--")):
+                continue
+            line = re.sub(r"^\[\s*\d+\]\s*", "", line)
+            if "(v6)" in line:
+                continue
+            m = re.match(
+                r"^(\d+)(?:/(tcp|udp))?\s+ALLOW(?:\s+IN)?\s+(\S+)",
+                line,
+                re.IGNORECASE,
+            )
+            if not m:
+                continue
+            port_s = m.group(1)
+            proto = (m.group(2) or "").lower()
+            src = m.group(3).strip()
+            is_anywhere = src.lower() == "anywhere"
+            # Port 8089/tcp boleh dibatasi khusus IP Master (lebih aman); port lainnya wajib Anywhere
+            if not is_anywhere and port_s != "8089":
+                continue
+            if proto in ("tcp", "udp"):
+                allowed.add(f"{port_s}/{proto}")
+            else:
+                allowed.add(f"{port_s}/tcp")
+                allowed.add(f"{port_s}/udp")
+        return allowed
+
+    def diagnose_slowdns(self, node: dict, current_wl_procs: set = None) -> dict:
+        wl_lower = {str(x).strip().lower() for x in (current_wl_procs or set()) if str(x).strip()}
+        wl_status = {p: (p.lower() in wl_lower) for p in PERMANENT_SLOWDNS_PROCS}
+        missing_wl = [p for p, ok in wl_status.items() if not ok]
+
+        try:
+            _, out = self.run_cmd(node, SLOWDNS_DIAG_SCRIPT, timeout=12)
+        except Exception as e:
+            return {
+                "online": False,
+                "error": str(e),
+                "ufw_status": "error",
+                "ports": {p: False for p, _ in SLOWDNS_REQUIRED_UFW_PORTS},
+                "missing_ports": [p for p, _ in SLOWDNS_REQUIRED_UFW_PORTS],
+                "services": [],
+                "wl_status": wl_status,
+                "missing_wl": missing_wl,
+                "ufw_ok": False,
+                "all_ok": False,
+            }
+
+        ufw_status = "unknown"
+        ufw_lines = []
+        services = []
+        for line in out.splitlines():
+            if line.startswith("UFW_STATUS="):
+                ufw_status = line.split("=", 1)[1].strip()
+            elif line.startswith("UFW_LINE|"):
+                ufw_lines.append(line[9:])
+            elif line.startswith("SVC|"):
+                parts = line.split("|", 2)
+                if len(parts) == 3:
+                    services.append((parts[1].strip(), parts[2].strip()))
+
+        allowed_set = self._parse_ufw_allowed_ports(ufw_lines)
+        ports_status = {p: (p in allowed_set) for p, _ in SLOWDNS_REQUIRED_UFW_PORTS}
+        missing_ports = [p for p, ok in ports_status.items() if not ok]
+        ufw_ok = (ufw_status != "missing") and (len(missing_ports) == 0)
+
+        return {
+            "online": True,
+            "error": "",
+            "ufw_status": ufw_status,
+            "ports": ports_status,
+            "missing_ports": missing_ports,
+            "services": services,
+            "wl_status": wl_status,
+            "missing_wl": missing_wl,
+            "ufw_ok": ufw_ok,
+            "all_ok": ufw_ok and (len(missing_wl) == 0),
+        }
+
+    def apply_slowdns_ufw_ports(self, node: dict) -> tuple[bool, str]:
+        """Membuka seluruh 7 port wajib SlowDNS yang belum terbuka di UFW (53, 5300, 80, 443, 8089)."""
+        pre_diag = self.diagnose_slowdns(node, set(PERMANENT_SLOWDNS_PROCS))
+        if not pre_diag["online"]:
+            return False, f"Gagal terhubung ke <b>{_esc(node['name'])}</b>: <code>{_esc(pre_diag['error'][:160])}</code>"
+        if pre_diag["ufw_status"] == "missing":
+            return False, f"UFW belum terpasang di <b>{_esc(node['name'])}</b> (jalankan <code>apt install -y ufw</code>)."
+
+        # Hanya tambahkan port yang memang masih kurang agar rule 8089/tcp terbatas IP Master yang sudah ada tidak berubah menjadi Anywhere
+        missing_set = set(pre_diag["missing_ports"])
+        to_add = [(p, c) for p, c in SLOWDNS_REQUIRED_UFW_PORTS if p in missing_set]
+        if not to_add:
+            return True, f"Semua 7 port SlowDNS sudah lengkap di UFW <b>{_esc(node['name'])}</b>."
+
+        cmds = [f"ufw allow {shlex.quote(port_spec)} comment {shlex.quote(comment)}" for port_spec, comment in to_add]
+        full_cmd = " && ".join(cmds)
+
+        try:
+            rc, out = self.run_cmd(node, full_cmd, timeout=20)
+            if rc != 0:
+                return False, f"Gagal membuka port UFW di <b>{_esc(node['name'])}</b>: <code>{_esc(out.strip()[:180])}</code>"
+
+            diag = self.diagnose_slowdns(node, set(PERMANENT_SLOWDNS_PROCS))
+            if diag["online"] and not diag["missing_ports"]:
+                note = ""
+                if diag["ufw_status"] == "inactive":
+                    note = " <i>(Catatan: aturan sudah ditambahkan, status UFW saat ini inactive)</i>"
+                added_str = ", ".join(p for p, _ in to_add)
+                return True, f"Port SlowDNS berhasil dibuka di UFW <b>{_esc(node['name'])}</b> (<code>{_esc(added_str)}</code>). Semua 7 port aktif.{note}"
+            miss = ", ".join(diag.get("missing_ports", []))
+            return False, f"Sebagian port belum terbaca ALLOW di <b>{_esc(node['name'])}</b>: <code>{_esc(miss)}</code>"
+        except Exception as e:
+            return False, f"Error di <b>{_esc(node['name'])}</b>: <code>{_esc(e)}</code>"

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Modern Telegram UI Helpers for VPS Guard Bot v6.2.
+Modern Telegram UI Helpers for VPS Guard Bot v6.5.
 Provides sleek cards, visual progress bars, status badges, and clean inline keyboards.
 """
 
@@ -136,6 +136,9 @@ def build_security_hub_keyboard(
     cpu_kill_thr: float = 95.0,
 ) -> types.InlineKeyboardMarkup:
     kb = types.InlineKeyboardMarkup(row_width=2)
+    kb.add(
+        types.InlineKeyboardButton("🩺 Diagnosa SlowDNS (UFW & Whitelist)", callback_data="m:sddiag"),
+    )
     kb.add(
         types.InlineKeyboardButton("🕵️ Scan Siluman", callback_data=f"sec:stealth:{node_id}"),
         types.InlineKeyboardButton("🔓 Port LISTEN", callback_data=f"sec:ports:{node_id}"),
@@ -430,7 +433,13 @@ def build_whitelist_keyboard(has_items: bool) -> types.InlineKeyboardMarkup:
 def build_whitelist_delete_keyboard(wl_data: dict) -> types.InlineKeyboardMarkup:
     kb = types.InlineKeyboardMarkup(row_width=2)
     btns = []
-    for idx, p in enumerate(wl_data.get("procs", [])[:12]):
+    perm_set = {x.lower() for x in wl_data.get("permanent_procs", [])}
+    deletable_procs = [
+        (idx, p)
+        for idx, p in enumerate(wl_data.get("procs", []))
+        if p.lower() not in perm_set
+    ]
+    for idx, p in deletable_procs[:12]:
         btns.append(types.InlineKeyboardButton(f"❌ Proc: {p[:14]}", callback_data=f"wl:dp:{idx}"))
     for idx, port in enumerate(wl_data.get("ports", [])[:10]):
         btns.append(types.InlineKeyboardButton(f"❌ Port: {port}", callback_data=f"wl:do:{idx}"))
@@ -442,4 +451,58 @@ def build_whitelist_delete_keyboard(wl_data: dict) -> types.InlineKeyboardMarkup
         types.InlineKeyboardButton("⬅️ Kembali Whitelist", callback_data="m:wl"),
         types.InlineKeyboardButton("🏠 Dashboard", callback_data="m:home"),
     )
+    return kb
+
+
+def build_slowdns_diag_keyboard(
+    active_node_id: str,
+    active_node_name: str,
+    active_needs_ufw: bool,
+    any_needs_ufw: bool,
+    total_nodes: int,
+    needs_wl: bool,
+) -> types.InlineKeyboardMarkup:
+    kb = types.InlineKeyboardMarkup(row_width=2)
+
+    if any_needs_ufw or needs_wl:
+        kb.add(
+            types.InlineKeyboardButton(
+                "⚡ Perbaiki Semua (UFW Semua VPS + Whitelist)",
+                callback_data="sd:fixall",
+            )
+        )
+
+    if active_needs_ufw:
+        kb.add(
+            types.InlineKeyboardButton(
+                f"🔓 Buka 7 Port UFW ({active_node_name[:16]})",
+                callback_data=f"sd:ufw:{active_node_id}",
+            )
+        )
+
+    if total_nodes > 1 and any_needs_ufw:
+        kb.add(
+            types.InlineKeyboardButton(
+                f"🌐 Buka 7 Port UFW di SEMUA VPS ({total_nodes})",
+                callback_data="sd:ufwall",
+            )
+        )
+
+    if needs_wl:
+        kb.add(
+            types.InlineKeyboardButton(
+                "✅ Pasang Whitelist SlowDNS Permanen",
+                callback_data="sd:wl",
+            )
+        )
+    else:
+        kb.add(
+            types.InlineKeyboardButton("✅ Lihat Daftar Whitelist", callback_data="m:wl"),
+        )
+
+    kb.add(
+        types.InlineKeyboardButton("🔄 Diagnosa Ulang", callback_data="m:sddiag"),
+        types.InlineKeyboardButton("⬅️ Security Hub", callback_data="m:sec"),
+    )
+    kb.add(types.InlineKeyboardButton("🏠 Dashboard", callback_data="m:home"))
     return kb

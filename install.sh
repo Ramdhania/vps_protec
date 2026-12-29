@@ -10,8 +10,29 @@ if [ "$EUID" -ne 0 ]; then
 fi
 
 echo "=== [1/6] Install dependensi sistem (Fail2Ban, UFW, Python, Unattended-Upgrades) ==="
+mkdir -p "${INSTALL_DIR}"
+TRACK_FILE="${INSTALL_DIR}/.installed_apt_pkgs"
+REQ_PKGS="python3 python3-venv python3-pip ufw fail2ban curl git unattended-upgrades"
+NEWLY_INSTALLED_PKGS=""
+for pkg in $REQ_PKGS; do
+    if ! dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null | grep -q "install ok installed"; then
+        NEWLY_INSTALLED_PKGS="${NEWLY_INSTALLED_PKGS} ${pkg}"
+    fi
+done
+
 apt-get update -y
-DEBIAN_FRONTEND=noninteractive apt-get install -y python3 python3-venv python3-pip ufw fail2ban curl git unattended-upgrades
+# shellcheck disable=SC2086
+DEBIAN_FRONTEND=noninteractive apt-get install -y $REQ_PKGS
+
+# Catat hanya paket yang BARU terpasang karena install.sh (dipakai oleh vps-guard-uninstall)
+if [ -n "$NEWLY_INSTALLED_PKGS" ]; then
+    touch "$TRACK_FILE"
+    for pkg in $NEWLY_INSTALLED_PKGS; do
+        if ! grep -qx "$pkg" "$TRACK_FILE" 2>/dev/null; then
+            printf '%s\n' "$pkg" >> "$TRACK_FILE"
+        fi
+    done
+fi
 
 echo "=== [2/6] Menyalin file ke ${INSTALL_DIR} ==="
 mkdir -p "${INSTALL_DIR}"
@@ -30,6 +51,13 @@ if [ -f "${SRC_DIR}/scripts/update.sh" ]; then
     chmod 755 "${INSTALL_DIR}/update.sh.vgnew"
     mv -f "${INSTALL_DIR}/update.sh.vgnew" "${INSTALL_DIR}/update.sh"
     ln -sf "${INSTALL_DIR}/update.sh" /usr/local/bin/vps-guard-update
+fi
+
+if [ -f "${SRC_DIR}/scripts/uninstall.sh" ]; then
+    cp "${SRC_DIR}/scripts/uninstall.sh" "${INSTALL_DIR}/uninstall.sh.vgnew"
+    chmod 755 "${INSTALL_DIR}/uninstall.sh.vgnew"
+    mv -f "${INSTALL_DIR}/uninstall.sh.vgnew" "${INSTALL_DIR}/uninstall.sh"
+    ln -sf "${INSTALL_DIR}/uninstall.sh" /usr/local/bin/vps-guard-uninstall
 fi
 
 if [ -f "${SRC_DIR}/scripts/security-guard.sh" ]; then
@@ -153,9 +181,10 @@ systemctl enable vps-guard
 systemctl restart vps-guard
 
 echo ""
-echo "✅ Instalasi / Upgrade VPS Guard Bot v6.2 selesai!"
+echo "✅ Instalasi / Upgrade VPS Guard Bot v6.5 selesai!"
 echo "Cek status bot     : systemctl status vps-guard"
 echo "Cek timer 5 menit  : systemctl list-timers vps-security-guard.timer"
 echo "Cek log bot        : journalctl -u vps-guard -f"
 echo "Update cepat       : vps-guard-update  (atau /update di Telegram)"
+echo "Uninstall bersih   : sudo vps-guard-uninstall"
 echo "Ganti password bot : python3 /opt/vps-guard/vps_guard.py --set-term-pass"
