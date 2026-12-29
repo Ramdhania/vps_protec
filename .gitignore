@@ -1,0 +1,10 @@
+.env
+.vault.key
+vps_nodes.enc
+audit_state*.json
+venv/
+__pycache__/
+*.pyc
+*.pyo
+*.log
+.DS_Store
