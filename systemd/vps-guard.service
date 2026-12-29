@@ -1,5 +1,5 @@
 [Unit]
-Description=VPS Guard Telegram Bot v6.1 (Multi-VPS Hardened Security Suite)
+Description=VPS Guard Telegram Bot v6.2 (Multi-VPS Hardened Security Suite)
 After=network-online.target
 Wants=network-online.target
 
@@ -10,6 +10,7 @@ WorkingDirectory=/opt/vps-guard
 ExecStart=/opt/vps-guard/venv/bin/python /opt/vps-guard/vps_guard.py
 Restart=always
 RestartSec=5
+KillMode=process
 
 [Install]
 WantedBy=multi-user.target

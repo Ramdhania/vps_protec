@@ -27,12 +27,16 @@ import getpass
 import hashlib
 import secrets
 import logging
+import traceback
+import functools
+import urllib.request
+import urllib.parse
 import ipaddress
 import threading
 import subprocess
 from datetime import datetime
 
-BOT_VERSION = "v6.1"
+BOT_VERSION = "v6.2"
 
 # =============================================================================
 # ENV LOADER & PBKDF2 PASSWORD HASHING (Tanpa dependency pihak ketiga)
@@ -227,6 +231,41 @@ from vps_manager import MultiVPSManager, inspect_tat_log_line, KNOWN_ATTACKER_IP
 
 load_env(ENV_PATH)
 
+
+def _env_int(key: str, default: int) -> int:
+    raw = os.getenv(key, "").strip()
+    if not raw:
+        return default
+    try:
+        return int(float(raw))
+    except (ValueError, TypeError):
+        return default
+
+
+def _env_float(key: str, default: float) -> float:
+    raw = os.getenv(key, "").strip()
+    if not raw:
+        return default
+    try:
+        return float(raw)
+    except (ValueError, TypeError):
+        return default
+
+
+def _send_raw_telegram_alert(text: str):
+    """Fallback pengiriman darurat via urllib (plain text) jika bot/HTML sedang error/crash."""
+    tok = os.getenv("BOT_TOKEN", "").strip()
+    cid = os.getenv("ADMIN_CHAT_ID", "").strip()
+    if not tok or not cid:
+        return
+    try:
+        payload = urllib.parse.urlencode({"chat_id": cid, "text": text[:4000]}).encode("utf-8")
+        req = urllib.request.Request(f"https://api.telegram.org/bot{tok}/sendMessage", data=payload)
+        urllib.request.urlopen(req, timeout=8)
+    except Exception:
+        pass
+
+
 # =============================================================================
 # KONFIGURASI
 # =============================================================================
@@ -239,9 +278,9 @@ if not BOT_TOKEN or not ADMIN_CHAT_ID_RAW.lstrip("-").isdigit() or int(ADMIN_CHA
 
 ADMIN_CHAT_ID = int(ADMIN_CHAT_ID_RAW)
 
-CPU_THRESHOLD = float(os.getenv("CPU_THRESHOLD", "85.0"))
-CONN_THRESHOLD = int(os.getenv("CONN_THRESHOLD", "100"))
-BW_THRESHOLD_MBPS = float(os.getenv("BW_THRESHOLD_MBPS", "150.0"))
+CPU_THRESHOLD = _env_float("CPU_THRESHOLD", 85.0)
+CONN_THRESHOLD = _env_int("CONN_THRESHOLD", 100)
+BW_THRESHOLD_MBPS = _env_float("BW_THRESHOLD_MBPS", 150.0)
 AUTO_BAN_DDOS = os.getenv("AUTO_BAN_DDOS", "false").lower() == "true"
 AUTO_BLOCK_TAT = os.getenv("AUTO_BLOCK_TAT", "true").lower() == "true"
 AUTO_HEAL_WATCHDOG = os.getenv("AUTO_HEAL_WATCHDOG", "true").lower() == "true"
@@ -249,20 +288,20 @@ AUTO_HARDEN_SSH_KEYONLY = os.getenv("AUTO_HARDEN_SSH_KEYONLY", "false").lower() 
 AUTO_HEAL_AUTH_KEYS = os.getenv("AUTO_HEAL_AUTH_KEYS", "true").lower() == "true"
 AUTO_KILL_MINER = os.getenv("AUTO_KILL_MINER", "true").lower() == "true"
 AUTO_KILL_HIGH_CPU = os.getenv("AUTO_KILL_HIGH_CPU", "true").lower() == "true"
-AUTO_KILL_CPU_THRESHOLD = float(os.getenv("AUTO_KILL_CPU_THRESHOLD", "95.0"))
-SECURITY_GUARD_INTERVAL = int(os.getenv("SECURITY_GUARD_INTERVAL", "300"))
-ALERT_COOLDOWN = int(os.getenv("ALERT_COOLDOWN", "300"))
-DAILY_REPORT_HOUR = int(os.getenv("DAILY_REPORT_HOUR", "8"))
-REMOTE_POLL_INTERVAL = int(os.getenv("REMOTE_POLL_INTERVAL", "30"))
+AUTO_KILL_CPU_THRESHOLD = _env_float("AUTO_KILL_CPU_THRESHOLD", 95.0)
+SECURITY_GUARD_INTERVAL = max(60, _env_int("SECURITY_GUARD_INTERVAL", 300))
+ALERT_COOLDOWN = max(10, _env_int("ALERT_COOLDOWN", 300))
+DAILY_REPORT_HOUR = _env_int("DAILY_REPORT_HOUR", 8) % 24
+REMOTE_POLL_INTERVAL = max(10, _env_int("REMOTE_POLL_INTERVAL", 30))
 
 REPO_URL = os.getenv("REPO_URL", "https://github.com/Ramdhania/vps_protec.git").strip()
 REPO_BRANCH = os.getenv("REPO_BRANCH", "main").strip() or "main"
 AUTO_UPDATE_BOT = os.getenv("AUTO_UPDATE_BOT", "false").lower() == "true"
-AUTO_UPDATE_INTERVAL_HOURS = max(1, int(os.getenv("AUTO_UPDATE_INTERVAL_HOURS", "24")))
+AUTO_UPDATE_INTERVAL_HOURS = max(1, _env_int("AUTO_UPDATE_INTERVAL_HOURS", 24))
 
 # Auto-Backup: jadwal HANYA bisa diset saat ON; jika ON tapi interval=0 -> otomatis dianggap OFF
 AUTO_BACKUP_ENABLED = os.getenv("AUTO_BACKUP_ENABLED", "false").lower() == "true"
-AUTO_BACKUP_INTERVAL_SEC = max(0, int(os.getenv("AUTO_BACKUP_INTERVAL_SEC", "0") or 0))
+AUTO_BACKUP_INTERVAL_SEC = max(0, _env_int("AUTO_BACKUP_INTERVAL_SEC", 0))
 AUTO_BACKUP_LABEL = os.getenv("AUTO_BACKUP_LABEL", "").strip()
 if AUTO_BACKUP_ENABLED and AUTO_BACKUP_INTERVAL_SEC <= 0:
     AUTO_BACKUP_ENABLED = False
@@ -271,10 +310,10 @@ BACKUP_STATE_FILE = os.path.join(BASE_DIR, "backup_state.json")
 
 TERMINAL_PASSWORD_HASH = os.getenv("TERMINAL_PASSWORD_HASH", "").strip()
 TERMINAL_PASSWORD = os.getenv("TERMINAL_PASSWORD", "").strip()
-TERMINAL_SESSION_TIMEOUT = int(os.getenv("TERMINAL_SESSION_TIMEOUT", "600"))
-TERMINAL_MAX_FAILS = int(os.getenv("TERMINAL_MAX_FAILS", "3"))
-TERMINAL_LOCKOUT_SEC = int(os.getenv("TERMINAL_LOCKOUT_SEC", "600"))
-TERMINAL_CMD_TIMEOUT = int(os.getenv("TERMINAL_CMD_TIMEOUT", "30"))
+TERMINAL_SESSION_TIMEOUT = max(60, _env_int("TERMINAL_SESSION_TIMEOUT", 600))
+TERMINAL_MAX_FAILS = max(1, _env_int("TERMINAL_MAX_FAILS", 3))
+TERMINAL_LOCKOUT_SEC = max(60, _env_int("TERMINAL_LOCKOUT_SEC", 600))
+TERMINAL_CMD_TIMEOUT = max(5, _env_int("TERMINAL_CMD_TIMEOUT", 30))
 
 INTERACTIVE_BLOCKED_CMDS = {"nano", "vim", "vi", "htop", "top", "less", "more", "tmux", "screen", "mc"}
 
@@ -338,6 +377,7 @@ prev_remote_net = {}    # nid -> (timestamp, rx_bytes, tx_bytes)
 high_cpu_proc_streaks = {}  # (nid, pid) -> consecutive count >= AUTO_KILL_CPU_THRESHOLD
 last_sec_guard_run = {}     # nid -> timestamp
 last_autokill_alert = {}    # key -> timestamp
+last_error_alert = {}       # sig -> timestamp
 last_auto_update_check = time.time()
 ban_history_timestamps = []
 tat_status_cache = {}  # node_id -> (timestamp, status_dict)
@@ -705,12 +745,83 @@ def get_bans_last_24h() -> int:
         return len(ban_history_timestamps)
 
 
+def _strip_html_tags(text: str) -> str:
+    return re.sub(r"</?(?:b|i|u|s|code|pre|blockquote|a\b[^>]*|span\b[^>]*)>", "", str(text))
+
+
 def safe_send(text: str, reply_markup=None):
     try:
         return bot.send_message(ADMIN_CHAT_ID, text, reply_markup=reply_markup)
     except Exception as e:
-        logger.error(f"Gagal mengirim pesan Telegram: {e}")
-        return None
+        logger.error(f"Gagal mengirim pesan Telegram (HTML): {e}")
+        # Fallback plain-text agar pesan tidak pernah hilang diam-diam bila HTML ditolak Telegram
+        try:
+            plain = _strip_html_tags(text)[:4000]
+            return bot.send_message(ADMIN_CHAT_ID, plain, reply_markup=reply_markup, parse_mode=None)
+        except Exception as e2:
+            logger.error(f"Gagal mengirim pesan Telegram (Plain): {e2}")
+            _send_raw_telegram_alert(f"⚠️ Gagal kirim pesan bot: {e}\n\n{_strip_html_tags(text)[:1500]}")
+            return None
+
+
+def report_process_error(process_name: str, exc: Exception, node: dict = None, cooldown_sec: int = 0):
+    """
+    Kirim notifikasi error terstruktur ke Telegram setiap kali suatu proses/tombol/perintah gagal.
+    cooldown_sec > 0 dipakai untuk background loop agar tidak spam jika error berulang terus.
+    """
+    exc_type = type(exc).__name__
+    exc_msg = str(exc).strip() or "(tidak ada pesan detail)"
+    tb_lines = traceback.format_exception(type(exc), exc, exc.__traceback__)
+    short_tb = "".join(tb_lines[-4:]) if tb_lines else f"{exc_type}: {exc_msg}"
+    logger.error(f"[ERROR:{process_name}] {exc_type}: {exc_msg}\n{short_tb}")
+
+    if cooldown_sec > 0:
+        sig = f"{process_name}:{exc_type}:{exc_msg[:80]}"
+        now = time.time()
+        with state_lock:
+            if now - last_error_alert.get(sig, 0) < cooldown_sec:
+                return
+            last_error_alert[sig] = now
+
+    try:
+        target = node or manager.get_active_node()
+        srv_name = target.get("name", "Local")
+        srv_host = target.get("host", "local")
+    except Exception:
+        srv_name, srv_host = "Local", "local"
+
+    card = format_card(
+        f"❌ [{esc(srv_name)}] PROSES GAGAL",
+        f"VPS: {esc(srv_name)} ({esc(srv_host)}) • Error Terdeteksi",
+        f"• <b>Proses:</b> <code>{esc(process_name)}</code>\n"
+        f"• <b>Tipe Error:</b> <code>{esc(exc_type)}</code>\n"
+        f"• <b>Penyebab:</b> <code>{esc(exc_msg[:400])}</code>\n\n"
+        f"<b>Detail Trace:</b>\n<pre>{esc(short_tb[-1200:])}</pre>",
+        datetime.now().strftime("⏱️ %d %b %Y • %H:%M:%S"),
+    )
+    res = safe_send(card, reply_markup=build_back_refresh_keyboard("m:home"))
+    if res is None:
+        _send_raw_telegram_alert(f"❌ [{srv_name}] PROSES GAGAL: {process_name}\n{exc_type}: {exc_msg}")
+
+
+def guard_handler(label: str):
+    """Decorator untuk menangkap & melaporkan SEMUA error tak terduga dari command/callback/text ke Telegram."""
+    def deco(fn):
+        @functools.wraps(fn)
+        def wrapper(*args, **kwargs):
+            try:
+                return fn(*args, **kwargs)
+            except Exception as e:
+                detail = label
+                if args:
+                    obj = args[0]
+                    if hasattr(obj, "data") and obj.data:
+                        detail = f"{label} ({obj.data})"
+                    elif hasattr(obj, "text") and obj.text:
+                        detail = f"{label} ({str(obj.text)[:40]})"
+                report_process_error(detail, e, cooldown_sec=0)
+        return wrapper
+    return deco
 
 
 def safe_delete(chat_id: int, message_id: int):
@@ -738,8 +849,10 @@ def render_screen(chat_id: int, text: str, reply_markup=None, edit_msg_id: int =
             )
             return
         except Exception as e:
-            if "message is not modified" in str(e).lower():
+            low = str(e).lower()
+            if "message is not modified" in low:
                 return
+            logger.warning(f"render_screen edit gagal ({e}), fallback kirim pesan baru...")
     safe_send(text, reply_markup=reply_markup)
 
 
@@ -854,7 +967,7 @@ def get_dashboard_view() -> tuple[str, types.InlineKeyboardMarkup]:
         f"• <b>Auto-Backup:</b> {'🟢 ' + esc(AUTO_BACKUP_LABEL) if is_auto_backup_effective() else '🔴 OFF'}  |  <b>Auto-Update:</b> {'🟢 ON' if AUTO_UPDATE_BOT else '🔴 OFF'}\n"
         f"• <b>Watchdog:</b> {auto_wd}  |  <b>Terminal:</b> {term_status}\n"
         f"• <b>Blokir (24j):</b> <code>{get_bans_last_24h()} IP</code>\n\n"
-        f"<blockquote>💡 Pilih menu di bawah atau buka <b>🧰 Security Hub</b> untuk scan siluman, port baru, watchdog, & patch OS.</blockquote>"
+        f"<blockquote>💡 Pilih menu di bawah atau buka <b>🧰 Security Hub</b> untuk scan siluman, port baru, watchdog, &amp; patch OS.</blockquote>"
     )
     text = format_card(
         f"🛡️ VPS GUARD PRO  •  {BOT_VERSION}",
@@ -869,7 +982,7 @@ def get_dashboard_view() -> tuple[str, types.InlineKeyboardMarkup]:
 def get_tat_view(node: dict) -> tuple[str, types.InlineKeyboardMarkup]:
     st = get_cached_tat_status(node, force_live=True)
     pids_str = ", ".join(st["pids"]) if st["pids"] else "Tidak ada"
-    auto_str = "🟢 AKTIF (Otomatis kill/mask & ban IP jika ada akses TAT)" if AUTO_BLOCK_TAT else "🔴 NONAKTIF"
+    auto_str = "🟢 AKTIF (Otomatis kill/mask &amp; ban IP jika ada akses TAT)" if AUTO_BLOCK_TAT else "🔴 NONAKTIF"
 
     lines = [
         f"• <b>Status Live:</b> <b>{st['status_text']}</b>",
@@ -898,7 +1011,7 @@ def get_tat_view(node: dict) -> tuple[str, types.InlineKeyboardMarkup]:
 
     ci_st = st.get("cloud_init_state", "missing")
     if ci_st == "masked":
-        ci_txt = "🟢 MASKED & DISABLED (Aman)"
+        ci_txt = "🟢 MASKED &amp; DISABLED (Aman)"
     elif ci_st == "unmasked":
         ci_txt = "🟡 AKTIF / BELUM DI-MASK (Bisa menimpa SSH key saat reboot)"
     else:
@@ -906,11 +1019,11 @@ def get_tat_view(node: dict) -> tuple[str, types.InlineKeyboardMarkup]:
     lines.append(f"• <b>cloud-init:</b> {ci_txt}")
 
     if st["is_active"]:
-        lines.append("\n<blockquote>⚠️ <b>PERINGATAN:</b> <code>tat_agent</code> masih aktif! Klik tombol <b>🛑 Matikan & Mask tat_agent</b> di bawah sekarang untuk menutup celah eksekusi root jarak jauh.</blockquote>")
+        lines.append("\n<blockquote>⚠️ <b>PERINGATAN:</b> <code>tat_agent</code> masih aktif! Klik tombol <b>🛑 Matikan &amp; Mask tat_agent</b> di bawah sekarang untuk menutup celah eksekusi root jarak jauh.</blockquote>")
 
     text = format_card(
         f"🛡️ CLOUD AGENT GUARD (LIVE) — {esc(node['name'])}",
-        "Proteksi Tencent TAT & Multi-Cloud Remote-Exec Agent",
+        "Proteksi Tencent TAT &amp; Multi-Cloud Remote-Exec Agent",
         "\n".join(lines),
         datetime.now().strftime("Live check %H:%M:%S"),
     )
@@ -1045,7 +1158,7 @@ def get_connections_view(node: dict) -> tuple[str, types.InlineKeyboardMarkup]:
 
     text = format_card(
         f"🔌 TOP KONEKSI AKTIF — {esc(node['name'])}",
-        f"Analisis Pemilik & Keamanan • Batas flood: {CONN_THRESHOLD} koneksi/IP",
+        f"Analisis Pemilik &amp; Keamanan • Batas flood: {CONN_THRESHOLD} koneksi/IP",
         body,
         "IP vital (Telegram / Cloud Internal) dilindungi agar tidak ter-ban.",
     )
@@ -1145,9 +1258,9 @@ def get_audit_view(node: dict) -> tuple[str, types.InlineKeyboardMarkup]:
         "etc_crontab": "System Cron (/etc/crontab)",
         "root_crontab": "Root Crontab (crontab -l)",
         "sshd_config_d": "SSH Config (/etc/ssh/sshd_config.d)",
-        "systemd_units": "Systemd Services & Timers (/etc/systemd/system)",
+        "systemd_units": "Systemd Services &amp; Timers (/etc/systemd/system)",
         "cron_d": "Cron Directory (/etc/cron.d)",
-        "sudoers": "Sudoers (/etc/sudoers & sudoers.d)",
+        "sudoers": "Sudoers (/etc/sudoers &amp; sudoers.d)",
     }
     changed_keys = {c[0] for c in changes}
     lines = []
@@ -1193,8 +1306,8 @@ def get_whitelist_view() -> tuple[str, types.InlineKeyboardMarkup]:
         f"<blockquote>💡 Item di daftar ini tidak akan memicu alert palsu pada layanan milik Anda sendiri (seperti VPN/VLESS/Proxy), sementara proses miner asli (<code>xmrig</code>, dll.) tetap selalu terdeteksi.</blockquote>"
     )
     text = format_card(
-        "✅ WHITELIST & PENGECUALIAN",
-        "Kelola Proses, Port, & IP Terpercaya",
+        "✅ WHITELIST &amp; PENGECUALIAN",
+        "Kelola Proses, Port, &amp; IP Terpercaya",
         body,
     )
     has_items = bool(wl["procs"] or wl["ports"] or wl["ips"])
@@ -1251,7 +1364,7 @@ def get_watchdog_view(node: dict) -> tuple[str, types.InlineKeyboardMarkup]:
     ufw_ic = "🟢" if wd["ufw"] == "active" else "🔴"
     f2b_ic = "🟢" if wd["f2b_active"] == "active" else "🔴"
     ssh_ic = "🟢" if wd["ssh_pw"] == "no" else ("🔴" if wd["ssh_pw"] == "yes" else "🟡")
-    auto_txt = "🟢 ON (Otomatis pulihkan UFW & Fail2Ban jika dimatikan)" if AUTO_HEAL_WATCHDOG else "🔴 OFF"
+    auto_txt = "🟢 ON (Otomatis pulihkan UFW &amp; Fail2Ban jika dimatikan)" if AUTO_HEAL_WATCHDOG else "🔴 OFF"
 
     lines = [
         node_label_line(node),
@@ -1264,16 +1377,16 @@ def get_watchdog_view(node: dict) -> tuple[str, types.InlineKeyboardMarkup]:
     if wd["issues"]:
         lines.append("\n<b>⚠️ Masalah Terdeteksi:</b>\n" + "\n".join(f"  • {esc(i)}" for i in wd["issues"]))
     else:
-        lines.append("\n✅ <b>Semua pertahanan inti dalam kondisi aman & aktif.</b>")
+        lines.append("\n✅ <b>Semua pertahanan inti dalam kondisi aman &amp; aktif.</b>")
 
     text = format_card(
         f"🛡️ ANTI-TAMPER WATCHDOG — {esc(node['name'])}",
-        "Proteksi UFW, Fail2Ban, & SSH Hardening",
+        "Proteksi UFW, Fail2Ban, &amp; SSH Hardening",
         "\n".join(lines),
     )
     kb = types.InlineKeyboardMarkup(row_width=2)
     if wd["ufw"] != "active" or wd["f2b_active"] != "active":
-        kb.add(types.InlineKeyboardButton("🛠️ Pulihkan UFW & Fail2Ban", callback_data=f"sec:wdheal:{node['id']}"))
+        kb.add(types.InlineKeyboardButton("🛠️ Pulihkan UFW &amp; Fail2Ban", callback_data=f"sec:wdheal:{node['id']}"))
     if wd["ssh_pw"] == "yes":
         kb.add(types.InlineKeyboardButton("🔒 Matikan Password SSH Sekarang", callback_data=f"sec:wdssh:{node['id']}"))
     kb.add(
@@ -1305,7 +1418,7 @@ def get_auth_keys_view(node: dict) -> tuple[str, types.InlineKeyboardMarkup]:
     t_lines = [f"  ✅ <code>{esc(manager.describe_ssh_key(k))}</code>" for k in trusted[:6]] or ["  <i>(belum disinkronkan — klik Sync Key Saat Ini)</i>"]
     lines = [
         node_label_line(node),
-        f"• <b>Auto-Heal authorized_keys:</b> {'🟢 ON (Otomatis hapus key asing & pulihkan key Anda)' if AUTO_HEAL_AUTH_KEYS else '🔴 OFF'}",
+        f"• <b>Auto-Heal authorized_keys:</b> {'🟢 ON (Otomatis hapus key asing &amp; pulihkan key Anda)' if AUTO_HEAL_AUTH_KEYS else '🔴 OFF'}",
         f"• <b>Key Aktif di Server:</b> <code>{len(current)}</code> | <b>Key Whitelist:</b> <code>{len(trusted)}</code>",
         "\n<b>🔑 Daftar Whitelist SSH Key Terpercaya:</b>\n" + "\n".join(t_lines),
     ]
@@ -1319,7 +1432,7 @@ def get_auth_keys_view(node: dict) -> tuple[str, types.InlineKeyboardMarkup]:
 
     text = format_card(
         f"🔑 SSH AUTHORIZED_KEYS GUARD — {esc(node['name'])}",
-        "Whitelist Key Terpercaya & Auto-Heal",
+        "Whitelist Key Terpercaya &amp; Auto-Heal",
         "\n".join(lines),
     )
     return text, build_auth_keys_keyboard(nid, AUTO_HEAL_AUTH_KEYS, bool(trusted))
@@ -1347,7 +1460,7 @@ def get_stealth_view(node: dict) -> tuple[str, types.InlineKeyboardMarkup]:
 
     text = format_card(
         f"🕵️ SCAN PROSES SILUMAN — {esc(node['name'])}",
-        "Deteksi /tmp, /dev/shm, hidden dot-path & binary (deleted)",
+        "Deteksi /tmp, /dev/shm, hidden dot-path &amp; binary (deleted)",
         body,
     )
     kb = types.InlineKeyboardMarkup(row_width=2)
@@ -1412,7 +1525,7 @@ def get_patch_view(node: dict) -> tuple[str, types.InlineKeyboardMarkup]:
         f"• <b>Security Update:</b> <code>{st['sec_upg']}</code> paket\n"
         f"• <b>Auto-Security Patch (unattended-upgrades):</b> {ua_ic}\n"
         f"• <b>Perlu Reboot:</b> {reb_txt}\n\n"
-        f"<blockquote>💡 Menjaga paket sistem & OpenSSH tetap terbaru menutup celah keamanan kernel/SSH.</blockquote>"
+        f"<blockquote>💡 Menjaga paket sistem &amp; OpenSSH tetap terbaru menutup celah keamanan kernel/SSH.</blockquote>"
     )
     text = format_card(
         f"🩹 SECURITY PATCH OS — {esc(node['name'])}",
@@ -1446,7 +1559,7 @@ def get_panic_view(node: dict) -> tuple[str, types.InlineKeyboardMarkup]:
             f"<b>Apa yang dilakukan Panic Mode?</b>\n"
             f"1. Memutus paksa (<b>Kick</b>) semua sesi SSH aktif.\n"
             f"2. Mengunci sesi Terminal bot seketika.\n"
-            f"3. Menutup port SSH dari seluruh publik via UFW (hanya mengizinkan IP Whitelist & server bot utama).\n\n"
+            f"3. Menutup port SSH dari seluruh publik via UFW (hanya mengizinkan IP Whitelist &amp; server bot utama).\n\n"
             f"<blockquote>⚠️ Anda tetap bisa mengontrol & membuka lockdown kapan saja lewat bot Telegram ini.</blockquote>"
         )
 
@@ -1489,7 +1602,7 @@ def get_backup_view() -> tuple[str, types.InlineKeyboardMarkup]:
     )
     text = format_card(
         "💾 BACKUP TERENKRIPSI BOT",
-        "Auto-Backup Fleksibel (Jam/Hari) & Restore Cepat",
+        "Auto-Backup Fleksibel (Jam/Hari) &amp; Restore Cepat",
         body,
     )
     return text, build_backup_keyboard(AUTO_BACKUP_ENABLED, AUTO_BACKUP_INTERVAL_SEC)
@@ -1502,11 +1615,11 @@ def get_update_view() -> tuple[str, types.InlineKeyboardMarkup]:
         f"• <b>Sumber Repo:</b> <code>{esc(REPO_URL)}</code>\n"
         f"• <b>Branch:</b> <code>{esc(REPO_BRANCH)}</code>\n"
         f"• <b>Auto-Update Bot:</b> {auto_str}\n\n"
-        f"<blockquote>💡 Jika <b>Auto-Update Bot ON</b>, bot hanya melakukan update & restart otomatis apabila terdeteksi commit baru di GitHub—token, password, vault VPS, dan whitelist Anda tetap aman.</blockquote>"
+        f"<blockquote>💡 Jika <b>Auto-Update Bot ON</b>, bot hanya melakukan update &amp; restart otomatis apabila terdeteksi commit baru di GitHub—token, password, vault VPS, dan whitelist Anda tetap aman.</blockquote>"
     )
     text = format_card(
         "⬆️ UPDATE VPS GUARD BOT",
-        "Manual & Auto-Update dari GitHub Repository",
+        "Manual &amp; Auto-Update dari GitHub Repository",
         body,
         "Atau jalankan di terminal VPS: vps-guard-update",
     )
@@ -1526,12 +1639,48 @@ def trigger_self_update(chat_id: int):
         "⏳ <b>Proses update dimulai...</b>\n"
         "Bot akan mengunduh versi terbaru dari GitHub dan me-restart otomatis. Tunggu ~15–30 detik hingga Dashboard baru muncul."
     )
-    subprocess.Popen(
-        ["nohup", "/bin/bash", update_script, "--notify"],
-        stdout=open("/var/log/vps-guard-update.log", "ab"),
-        stderr=subprocess.STDOUT,
-        start_new_session=True,
-    )
+
+    unit_name = f"vps-guard-updater-{int(time.time())}"
+    log_path = "/var/log/vps-guard-update.log"
+    try:
+        if os.path.exists("/usr/bin/systemd-run") or os.path.exists("/bin/systemd-run"):
+            res = subprocess.run(
+                [
+                    "systemd-run",
+                    f"--unit={unit_name}",
+                    "--no-block",
+                    "--collect",
+                    f"--property=StandardOutput=append:{log_path}",
+                    f"--property=StandardError=append:{log_path}",
+                    "/bin/bash",
+                    update_script,
+                    "--notify",
+                ],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=10,
+            )
+            if res.returncode == 0:
+                logger.info(f"Updater dijalankan via transient systemd unit: {unit_name}")
+                return
+            logger.warning(f"systemd-run gagal ({res.stderr.strip()}), fallback ke nohup...")
+    except Exception as e:
+        logger.warning(f"systemd-run error ({e}), fallback ke nohup...")
+
+    try:
+        log_fh = open(log_path, "ab")
+        subprocess.Popen(
+            ["nohup", "/bin/bash", update_script, "--notify"],
+            stdin=subprocess.DEVNULL,
+            stdout=log_fh,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+            close_fds=True,
+        )
+    except Exception as e:
+        report_process_error("Menjalankan update.sh", e, cooldown_sec=0)
 
 
 # =============================================================================
@@ -1828,6 +1977,7 @@ def finalize_add_vps(chat_id: int):
 # COMMAND HANDLERS
 # =============================================================================
 @bot.message_handler(commands=["start", "help", "menu"])
+@guard_handler("cmd_menu")
 def cmd_menu(message):
     if not is_admin_msg(message):
         return
@@ -1837,6 +1987,7 @@ def cmd_menu(message):
 
 
 @bot.message_handler(commands=["keys", "authkeys"])
+@guard_handler("cmd_keys")
 def cmd_keys(message):
     if not is_admin_msg(message):
         return
@@ -1846,6 +1997,7 @@ def cmd_keys(message):
 
 
 @bot.message_handler(commands=["guard"])
+@guard_handler("cmd_guard")
 def cmd_guard(message):
     if not is_admin_msg(message):
         return
@@ -1860,11 +2012,12 @@ def cmd_guard(message):
         f"{node_label_line(node)}\n\n"
         + ("\n".join(f"• ✅ {esc(a)}" for a in acts) if acts else "✅ <b>Bersih!</b> Tidak ditemukan backdoor, miner, siluman, cron jahat, maupun SSH key asing.")
     )
-    card = format_card(f"🧹 [{esc(node['name'])}] SECURITY-GUARD SCAN", "Pemindaian & Pembersihan Instan", body)
+    card = format_card(f"🧹 [{esc(node['name'])}] SECURITY-GUARD SCAN", "Pemindaian &amp; Pembersihan Instan", body)
     bot.reply_to(message, card, reply_markup=build_back_refresh_keyboard("m:sec"))
 
 
 @bot.message_handler(commands=["security", "sec"])
+@guard_handler("cmd_security")
 def cmd_security(message):
     if not is_admin_msg(message):
         return
@@ -1874,6 +2027,7 @@ def cmd_security(message):
 
 
 @bot.message_handler(commands=["panic"])
+@guard_handler("cmd_panic")
 def cmd_panic(message):
     if not is_admin_msg(message):
         return
@@ -1883,6 +2037,7 @@ def cmd_panic(message):
 
 
 @bot.message_handler(commands=["backup"])
+@guard_handler("cmd_backup")
 def cmd_backup(message):
     if not is_admin_msg(message):
         return
@@ -1892,6 +2047,7 @@ def cmd_backup(message):
 
 
 @bot.message_handler(commands=["tat"])
+@guard_handler("cmd_tat")
 def cmd_tat(message):
     if not is_admin_msg(message):
         return
@@ -1901,6 +2057,7 @@ def cmd_tat(message):
 
 
 @bot.message_handler(commands=["update"])
+@guard_handler("cmd_update")
 def cmd_update(message):
     if not is_admin_msg(message):
         return
@@ -1910,6 +2067,7 @@ def cmd_update(message):
 
 
 @bot.message_handler(commands=["vps"])
+@guard_handler("cmd_vps")
 def cmd_vps(message):
     if not is_admin_msg(message):
         return
@@ -1925,6 +2083,7 @@ def cmd_vps(message):
 
 
 @bot.message_handler(commands=["term", "terminal"])
+@guard_handler("cmd_terminal")
 def cmd_terminal(message):
     if not is_admin_msg(message):
         return
@@ -1932,6 +2091,7 @@ def cmd_terminal(message):
 
 
 @bot.message_handler(commands=["lock"])
+@guard_handler("cmd_lock")
 def cmd_lock(message):
     if not is_admin_msg(message):
         return
@@ -1941,6 +2101,7 @@ def cmd_lock(message):
 
 
 @bot.message_handler(commands=["sh"])
+@guard_handler("cmd_sh")
 def cmd_sh(message):
     if not is_admin_msg(message):
         return
@@ -1956,6 +2117,7 @@ def cmd_sh(message):
 
 
 @bot.message_handler(commands=["status"])
+@guard_handler("cmd_status")
 def cmd_status(message):
     if not is_admin_msg(message):
         return
@@ -1965,6 +2127,7 @@ def cmd_status(message):
 
 
 @bot.message_handler(commands=["top"])
+@guard_handler("cmd_top")
 def cmd_top(message):
     if not is_admin_msg(message):
         return
@@ -1974,6 +2137,7 @@ def cmd_top(message):
 
 
 @bot.message_handler(commands=["net"])
+@guard_handler("cmd_net")
 def cmd_net(message):
     if not is_admin_msg(message):
         return
@@ -1983,6 +2147,7 @@ def cmd_net(message):
 
 
 @bot.message_handler(commands=["conn"])
+@guard_handler("cmd_conn")
 def cmd_conn(message):
     if not is_admin_msg(message):
         return
@@ -1992,6 +2157,7 @@ def cmd_conn(message):
 
 
 @bot.message_handler(commands=["who"])
+@guard_handler("cmd_who")
 def cmd_who(message):
     if not is_admin_msg(message):
         return
@@ -2001,6 +2167,7 @@ def cmd_who(message):
 
 
 @bot.message_handler(commands=["services"])
+@guard_handler("cmd_services")
 def cmd_services(message):
     if not is_admin_msg(message):
         return
@@ -2010,6 +2177,7 @@ def cmd_services(message):
 
 
 @bot.message_handler(commands=["whitelist", "wl"])
+@guard_handler("cmd_whitelist")
 def cmd_whitelist(message):
     if not is_admin_msg(message):
         return
@@ -2019,6 +2187,7 @@ def cmd_whitelist(message):
 
 
 @bot.message_handler(commands=["audit"])
+@guard_handler("cmd_audit")
 def cmd_audit(message):
     if not is_admin_msg(message):
         return
@@ -2028,6 +2197,7 @@ def cmd_audit(message):
 
 
 @bot.message_handler(commands=["kill"])
+@guard_handler("cmd_kill")
 def cmd_kill(message):
     if not is_admin_msg(message):
         return
@@ -2040,6 +2210,7 @@ def cmd_kill(message):
 
 
 @bot.message_handler(commands=["ban"])
+@guard_handler("cmd_ban")
 def cmd_ban(message):
     if not is_admin_msg(message):
         return
@@ -2054,6 +2225,7 @@ def cmd_ban(message):
 
 
 @bot.message_handler(commands=["unban"])
+@guard_handler("cmd_unban")
 def cmd_unban(message):
     if not is_admin_msg(message):
         return
@@ -2066,6 +2238,7 @@ def cmd_unban(message):
 
 
 @bot.message_handler(commands=["reboot"])
+@guard_handler("cmd_reboot")
 def cmd_reboot(message):
     if not is_admin_msg(message):
         return
@@ -2088,6 +2261,7 @@ def cmd_reboot(message):
 # INLINE CALLBACK HANDLER (SMOOTH IN-PLACE DASHBOARD)
 # =============================================================================
 @bot.callback_query_handler(func=lambda call: True)
+@guard_handler("handle_callbacks")
 def handle_callbacks(call):
     global AUTO_BLOCK_TAT, AUTO_HEAL_WATCHDOG, AUTO_HARDEN_SSH_KEYONLY, AUTO_HEAL_AUTH_KEYS, AUTO_KILL_MINER, AUTO_KILL_HIGH_CPU, AUTO_UPDATE_BOT, AUTO_BACKUP_ENABLED, AUTO_BACKUP_INTERVAL_SEC, AUTO_BACKUP_LABEL
     if not is_admin_call(call):
@@ -2322,7 +2496,7 @@ def handle_callbacks(call):
                 f"• Key sah dipulihkan: <code>{len(res['missing'])}</code>"
             )
         else:
-            safe_send(f"✅ <b>[{esc(node['name'])}]</b> <code>authorized_keys</code> sudah bersih & sesuai whitelist.")
+            safe_send(f"✅ <b>[{esc(node['name'])}]</b> <code>authorized_keys</code> sudah bersih &amp; sesuai whitelist.")
         text, kb = get_auth_keys_view(node)
         render_screen(ADMIN_CHAT_ID, text, kb, msg_id)
     elif data.startswith("sec:guard:"):
@@ -2337,7 +2511,7 @@ def handle_callbacks(call):
             f"{node_label_line(node)}\n\n"
             + ("\n".join(f"• ✅ {esc(a)}" for a in acts) if acts else "✅ <b>Bersih!</b> Tidak ditemukan backdoor, miner, proses siluman, cron jahat, maupun SSH key asing.")
         )
-        card = format_card(f"🧹 [{esc(node['name'])}] SECURITY-GUARD SCAN", "Pemindaian & Pembersihan Instan", body)
+        card = format_card(f"🧹 [{esc(node['name'])}] SECURITY-GUARD SCAN", "Pemindaian &amp; Pembersihan Instan", body)
         render_screen(ADMIN_CHAT_ID, card, build_back_refresh_keyboard("m:sec"), msg_id)
     elif data.startswith("sec:uadisable:"):
         nid = data.split(":", 2)[2]
@@ -2528,7 +2702,7 @@ def handle_callbacks(call):
         reset_wizards(lock_terminal=True)
         nodes = manager.list_nodes()
         card = format_card(
-            "🖥️ PILIH & KELOLA VPS",
+            "🖥️ PILIH &amp; KELOLA VPS",
             f"Total: {len(nodes)} server • Aktif: {esc(active['name'])}",
             "Klik server untuk berpindah target kontrol (terminal otomatis mengunci ulang saat pindah VPS), atau tambahkan VPS baru.",
         )
@@ -2766,6 +2940,7 @@ def handle_callbacks(call):
 # DOCUMENT HANDLER (UPLOAD FILE PRIVATE KEY SSH)
 # =============================================================================
 @bot.message_handler(content_types=["document"])
+@guard_handler("handle_document")
 def handle_document(message):
     if not is_admin_msg(message):
         return
@@ -2808,6 +2983,7 @@ def handle_document(message):
 # FREE-TEXT HANDLER
 # =============================================================================
 @bot.message_handler(func=lambda m: True, content_types=["text"])
+@guard_handler("handle_text_messages")
 def handle_text_messages(message):
     if not is_admin_msg(message):
         return
@@ -3558,7 +3734,7 @@ def system_monitor_loop():
                 if (now - last_bk) >= AUTO_BACKUP_INTERVAL_SEC:
                     ok_bk, res_bk = send_encrypted_backup_now(is_auto=True)
                     if not ok_bk:
-                        logger.error(f"Auto-backup gagal: {res_bk}")
+                        report_process_error("Auto-Backup Terjadwal", RuntimeError(res_bk), local_node, cooldown_sec=300)
 
             # Jadwal Auto-Update Bot (hanya jalan jika AUTO_UPDATE_BOT ON & ada commit baru di GitHub)
             global last_auto_update_check
@@ -3574,7 +3750,7 @@ def system_monitor_loop():
 
             time.sleep(4)
         except Exception as e:
-            logger.error(f"Error di system_monitor_loop: {e}")
+            report_process_error("Background System Monitor", e, cooldown_sec=300)
             time.sleep(5)
 
 
@@ -3610,7 +3786,7 @@ def local_tat_watcher_loop():
                             snippet=ev["snippet"],
                         )
         except Exception as e:
-            logger.error(f"Error di local_tat_watcher_loop: {e}")
+            report_process_error("TAT Log Watcher", e, cooldown_sec=300)
             time.sleep(10)
 
 
@@ -3651,30 +3827,47 @@ def local_fail2ban_watcher_loop():
                         )
                         safe_send(card, reply_markup=kb)
         except Exception as e:
-            logger.error(f"Error di local_fail2ban_watcher_loop: {e}")
+            report_process_error("Fail2Ban Log Watcher", e, cooldown_sec=300)
             time.sleep(10)
 
 
 if __name__ == "__main__":
-    load_whitelist()
-    local_boot = manager.get_node("local")
-    manager.check_audit(local_boot)
     try:
-        manager.check_new_listen_ports(local_boot)
-    except Exception:
-        pass
-    try:
-        manager.check_and_heal_auth_keys(local_boot, auto_heal=False)
-    except Exception:
-        pass
-    register_bot_commands()
+        load_whitelist()
+        local_boot = manager.get_node("local")
+        try:
+            manager.check_audit(local_boot)
+        except Exception as e:
+            report_process_error("Startup Audit Baseline", e, local_boot, cooldown_sec=0)
+        try:
+            manager.check_new_listen_ports(local_boot)
+        except Exception as e:
+            logger.warning(f"Skip startup ports baseline: {e}")
+        try:
+            manager.check_and_heal_auth_keys(local_boot, auto_heal=False)
+        except Exception as e:
+            logger.warning(f"Skip startup auth_keys baseline: {e}")
 
-    text, kb = get_dashboard_view()
-    safe_send(text, reply_markup=kb)
+        register_bot_commands()
 
-    threading.Thread(target=system_monitor_loop, daemon=True).start()
-    threading.Thread(target=local_tat_watcher_loop, daemon=True).start()
-    threading.Thread(target=local_fail2ban_watcher_loop, daemon=True).start()
+        text, kb = get_dashboard_view()
+        safe_send(text, reply_markup=kb)
 
-    logger.info(f"VPS Guard Bot {BOT_VERSION} (Multi-VPS + Anti-TAT Guard) berjalan...")
-    bot.infinity_polling(timeout=60, long_polling_timeout=30, skip_pending=True)
+        threading.Thread(target=system_monitor_loop, daemon=True).start()
+        threading.Thread(target=local_tat_watcher_loop, daemon=True).start()
+        threading.Thread(target=local_fail2ban_watcher_loop, daemon=True).start()
+
+        logger.info(f"VPS Guard Bot {BOT_VERSION} (Multi-VPS + Anti-TAT Guard) berjalan...")
+        bot.infinity_polling(timeout=60, long_polling_timeout=30, skip_pending=True)
+    except KeyboardInterrupt:
+        logger.info("Bot dihentikan oleh KeyboardInterrupt.")
+    except Exception as fatal_exc:
+        tb_txt = traceback.format_exc()
+        logger.critical(f"FATAL CRASH di VPS Guard Bot:\n{tb_txt}")
+        _send_raw_telegram_alert(
+            f"💥 BOT CRASH ({BOT_VERSION})\n"
+            f"Tipe: {type(fatal_exc).__name__}\n"
+            f"Error: {fatal_exc}\n\n"
+            f"Detail:\n{tb_txt[-1500:]}"
+        )
+        raise

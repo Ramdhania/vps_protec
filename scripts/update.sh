@@ -1,18 +1,37 @@
 #!/bin/bash
+# Wrapped in { ...; } so Bash loads the ENTIRE script into memory before executing line 1,
+# AND every file (including update.sh itself) is replaced atomically via mv (new inode).
+{
 set -e
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
+export GIT_TERMINAL_PROMPT=0
+export DEBIAN_FRONTEND=noninteractive
 
 INSTALL_DIR="/opt/vps-guard"
 ENV_FILE="${INSTALL_DIR}/.env"
-NOTIFY=0
+LOG_FILE="/var/log/vps-guard-update.log"
+NOTIFY=1  # Selalu kirim notifikasi Telegram jika GAGAL (baik dari bot maupun terminal)
 
-if [ "${1:-}" = "--notify" ]; then
-    NOTIFY=1
+if [ "${1:-}" = "--quiet" ]; then
+    NOTIFY=0
 fi
 
 if [ "$EUID" -ne 0 ]; then
     echo "[ERROR] Jalankan update sebagai root: sudo vps-guard-update"
     exit 1
 fi
+
+mkdir -p "$(dirname "$LOG_FILE")"
+# Jika dijalankan interaktif di terminal, rekam juga output ke LOG_FILE agar error bisa dibaca & dikirim ke Telegram
+if [ -t 1 ] && [ "${VG_TEE_ACTIVE:-0}" != "1" ]; then
+    export VG_TEE_ACTIVE=1
+    exec > >(tee -a "$LOG_FILE") 2>&1
+fi
+
+echo ""
+echo "=================================================="
+echo "[$(date '+%Y-%m-%d %H:%M:%S')] Memulai update VPS Guard Bot..."
+echo "=================================================="
 
 send_tg() {
     local msg="$1"
@@ -24,16 +43,49 @@ send_tg() {
             curl -s --max-time 8 -X POST "https://api.telegram.org/bot${tok}/sendMessage" \
                 -d chat_id="${cid}" \
                 --data-urlencode "text=${msg}" \
-                -d parse_mode="HTML" >/dev/null 2>&1 || true
+                -d parse_mode="HTML" >/dev/null 2>&1 || \
+            curl -s --max-time 8 -X POST "https://api.telegram.org/bot${tok}/sendMessage" \
+                -d chat_id="${cid}" \
+                --data-urlencode "text=${msg}" >/dev/null 2>&1 || true
         fi
     fi
 }
 
-on_error() {
-    local sname
-    sname=$(grep -E "^LOCAL_VPS_NAME=" "$ENV_FILE" 2>/dev/null | tail -n 1 | cut -d"=" -f2- | tr -d "\"'\r\n")
+get_server_name() {
+    local sname=""
+    if [ -r "$ENV_FILE" ]; then
+        sname=$(grep -E "^LOCAL_VPS_NAME=" "$ENV_FILE" 2>/dev/null | tail -n 1 | cut -d"=" -f2- | tr -d "\"'\r\n")
+    fi
     [ -z "$sname" ] && sname=$(hostname)
-    send_tg "❌ <b>[${sname}] UPDATE BOT GAGAL</b>\nPeriksa log di VPS: <code>tail -n 30 /var/log/vps-guard-update.log</code>"
+    printf '%s' "$sname"
+}
+
+TMP_DIR="/tmp/vps-guard-update-$$"
+CURRENT_STAGE="Inisialisasi"
+
+on_error() {
+    local rc=$?
+    rm -rf "$TMP_DIR" 2>/dev/null || true
+    local sname tail_log msg
+    sname=$(get_server_name)
+    tail_log=""
+    if [ -r "$LOG_FILE" ]; then
+        tail_log=$(tail -n 12 "$LOG_FILE" 2>/dev/null | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g' | head -c 1000 || true)
+    fi
+    msg="❌ <b>[${sname}] UPDATE BOT GAGAL</b>
+<code>━━━━━━━━━━━━━━━━━━━━</code>
+• <b>Tahap Gagal:</b> <code>${CURRENT_STAGE}</code>
+• <b>Exit Code:</b> <code>${rc}</code>
+• <b>Log VPS:</b> <code>tail -n 30 ${LOG_FILE}</code>"
+    if [ -n "$tail_log" ]; then
+        msg="${msg}
+
+<b>Detail Error:</b>
+<pre>${tail_log}</pre>"
+    fi
+    send_tg "$msg"
+    echo "[ERROR] Update gagal pada tahap: ${CURRENT_STAGE} (exit ${rc})"
+    exit "$rc"
 }
 trap on_error ERR
 
@@ -47,65 +99,101 @@ if [ -r "$ENV_FILE" ]; then
     [ -n "$CFG_BR" ] && REPO_BRANCH="$CFG_BR"
 fi
 
+CURRENT_STAGE="Memastikan Git terpasang"
 if ! command -v git >/dev/null 2>&1; then
     apt-get update -y
     apt-get install -y git
 fi
 
-TMP_DIR="/tmp/vps-guard-update-$$"
 rm -rf "$TMP_DIR"
 
-echo "=== [1/4] Mengunduh versi terbaru dari ${REPO_URL} (${REPO_BRANCH}) ==="
-git clone --depth 1 -b "$REPO_BRANCH" "$REPO_URL" "$TMP_DIR"
+CURRENT_STAGE="Mengunduh repository GitHub (${REPO_BRANCH})"
+echo "=== [1/5] Mengunduh versi terbaru dari ${REPO_URL} (${REPO_BRANCH}) ==="
+timeout 90 git clone --depth 1 -b "$REPO_BRANCH" "$REPO_URL" "$TMP_DIR"
 COMMIT_SHA=$(git -C "$TMP_DIR" rev-parse HEAD 2>/dev/null || true)
 
-SRC_DIR="$TMP_DIR"
-if [ ! -f "${SRC_DIR}/vps_guard.py" ]; then
-    FOUND_MAIN=$(find "$TMP_DIR" -maxdepth 2 -name "vps_guard.py" | head -n 1)
-    if [ -n "$FOUND_MAIN" ]; then
-        SRC_DIR="$(dirname "$FOUND_MAIN")"
-    else
-        echo "[ERROR] File vps_guard.py tidak ditemukan di repository!"
-        rm -rf "$TMP_DIR"
-        exit 1
-    fi
+# Pilih folder yang memiliki vps_guard.py versi TERBARU (aman meski repo punya file lama di root & baru di subfolder)
+CURRENT_STAGE="Mendeteksi direktori source terbaru"
+SRC_DIR=$(python3 - "$TMP_DIR" <<'PYEOF'
+import os, re, sys
+root = sys.argv[1]
+candidates = []
+for cur, dirs, files in os.walk(root):
+    rel_depth = os.path.relpath(cur, root).count(os.sep)
+    if cur == root:
+        rel_depth = 0
+    if rel_depth > 2:
+        dirs[:] = []
+        continue
+    dirs[:] = [d for d in dirs if d != ".git"]
+    if "vps_guard.py" in files:
+        p = os.path.join(cur, "vps_guard.py")
+        txt = open(p, encoding="utf-8", errors="ignore").read(4000)
+        m = re.search(r'BOT_VERSION\s*=\s*"v?([0-9]+(?:\.[0-9]+)*)"', txt)
+        ver = tuple(int(x) for x in m.group(1).split(".")) if m else (0,)
+        candidates.append((ver, -rel_depth, cur))
+if not candidates:
+    sys.exit(1)
+candidates.sort(reverse=True)
+print(candidates[0][2])
+PYEOF
+)
+
+if [ -z "$SRC_DIR" ] || [ ! -f "${SRC_DIR}/vps_guard.py" ]; then
+    echo "[ERROR] File vps_guard.py tidak ditemukan di repository!"
+    exit 1
 fi
 
-echo "=== [2/4] Menyalin file terbaru ke ${INSTALL_DIR} ==="
+NEW_VER=$(grep -E '^BOT_VERSION\s*=' "${SRC_DIR}/vps_guard.py" | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/' || true)
+[ -z "$NEW_VER" ] && NEW_VER="unknown"
+echo "ℹ️  Source terdeteksi: ${SRC_DIR} (Versi: ${NEW_VER})"
+
+CURRENT_STAGE="Validasi sintaks file Python terbaru"
+python3 -m py_compile "${SRC_DIR}/vps_guard.py" "${SRC_DIR}/vps_manager.py" "${SRC_DIR}/ui_helpers.py"
+
+CURRENT_STAGE="Menyalin file terbaru ke ${INSTALL_DIR}"
+echo "=== [2/5] Menyalin file terbaru secara atomik ke ${INSTALL_DIR} ==="
 mkdir -p "${INSTALL_DIR}"
-cp "${SRC_DIR}/vps_guard.py" "${INSTALL_DIR}/"
-cp "${SRC_DIR}/vps_manager.py" "${INSTALL_DIR}/"
-cp "${SRC_DIR}/ui_helpers.py" "${INSTALL_DIR}/"
-cp "${SRC_DIR}/requirements.txt" "${INSTALL_DIR}/"
-[ -f "${SRC_DIR}/.env.example" ] && cp "${SRC_DIR}/.env.example" "${INSTALL_DIR}/"
+atomic_install() {
+    local src="$1"
+    local dst="$2"
+    local mode="${3:-644}"
+    cp "$src" "${dst}.vgnew"
+    chmod "$mode" "${dst}.vgnew"
+    mv -f "${dst}.vgnew" "$dst"
+}
+
+atomic_install "${SRC_DIR}/vps_guard.py" "${INSTALL_DIR}/vps_guard.py" 755
+atomic_install "${SRC_DIR}/vps_manager.py" "${INSTALL_DIR}/vps_manager.py" 644
+atomic_install "${SRC_DIR}/ui_helpers.py" "${INSTALL_DIR}/ui_helpers.py" 644
+atomic_install "${SRC_DIR}/requirements.txt" "${INSTALL_DIR}/requirements.txt" 644
+[ -f "${SRC_DIR}/.env.example" ] && atomic_install "${SRC_DIR}/.env.example" "${INSTALL_DIR}/.env.example" 644
 [ -n "$COMMIT_SHA" ] && printf '%s\n' "$COMMIT_SHA" > "${INSTALL_DIR}/.last_commit"
 
 if [ -f "${SRC_DIR}/scripts/update.sh" ]; then
-    cp "${SRC_DIR}/scripts/update.sh" "${INSTALL_DIR}/update.sh"
-    chmod 755 "${INSTALL_DIR}/update.sh"
+    atomic_install "${SRC_DIR}/scripts/update.sh" "${INSTALL_DIR}/update.sh" 755
     ln -sf "${INSTALL_DIR}/update.sh" /usr/local/bin/vps-guard-update
 fi
 if [ -f "${SRC_DIR}/scripts/security-guard.sh" ]; then
-    cp "${SRC_DIR}/scripts/security-guard.sh" "${INSTALL_DIR}/security-guard.sh"
-    chmod 755 "${INSTALL_DIR}/security-guard.sh"
+    atomic_install "${SRC_DIR}/scripts/security-guard.sh" "${INSTALL_DIR}/security-guard.sh" 755
 fi
 if [ -f "${SRC_DIR}/scripts/ssh-alert.sh" ]; then
-    cp "${SRC_DIR}/scripts/ssh-alert.sh" /etc/profile.d/ssh-alert.sh
-    chmod 755 /etc/profile.d/ssh-alert.sh
+    atomic_install "${SRC_DIR}/scripts/ssh-alert.sh" /etc/profile.d/ssh-alert.sh 755
 fi
 if [ -f "${SRC_DIR}/systemd/vps-guard.service" ]; then
-    cp "${SRC_DIR}/systemd/vps-guard.service" /etc/systemd/system/vps-guard.service
+    atomic_install "${SRC_DIR}/systemd/vps-guard.service" /etc/systemd/system/vps-guard.service 644
 fi
 if [ -f "${SRC_DIR}/systemd/vps-security-guard.service" ] && [ -f "${SRC_DIR}/systemd/vps-security-guard.timer" ]; then
-    cp "${SRC_DIR}/systemd/vps-security-guard.service" /etc/systemd/system/vps-security-guard.service
-    cp "${SRC_DIR}/systemd/vps-security-guard.timer" /etc/systemd/system/vps-security-guard.timer
+    atomic_install "${SRC_DIR}/systemd/vps-security-guard.service" /etc/systemd/system/vps-security-guard.service 644
+    atomic_install "${SRC_DIR}/systemd/vps-security-guard.timer" /etc/systemd/system/vps-security-guard.timer 644
 fi
 
-echo "=== [3/4] Update library Python & sinkronisasi .env ==="
+CURRENT_STAGE="Install dependensi Python & sinkronisasi .env"
+echo "=== [3/5] Update library Python & sinkronisasi .env ==="
 if [ ! -d "${INSTALL_DIR}/venv" ]; then
     python3 -m venv "${INSTALL_DIR}/venv"
 fi
-"${INSTALL_DIR}/venv/bin/pip" install -q -r "${INSTALL_DIR}/requirements.txt"
+timeout 180 "${INSTALL_DIR}/venv/bin/pip" install -q -r "${INSTALL_DIR}/requirements.txt"
 
 if [ -f "${INSTALL_DIR}/.env" ] && [ -f "${INSTALL_DIR}/.env.example" ]; then
     python3 - "${INSTALL_DIR}/.env" "${INSTALL_DIR}/.env.example" <<'PYEOF'
@@ -137,13 +225,34 @@ PYEOF
     chmod 600 "${INSTALL_DIR}/.env"
 fi
 
-echo "=== [4/4] Me-restart service vps-guard & security-guard timer ==="
+CURRENT_STAGE="Restart service vps-guard"
+echo "=== [4/5] Me-restart service vps-guard & security-guard timer ==="
 rm -rf "$TMP_DIR"
 systemctl daemon-reload
 if [ -f /etc/systemd/system/vps-security-guard.timer ]; then
     systemctl enable --now vps-security-guard.timer 2>/dev/null || true
 fi
 systemctl restart vps-guard
-trap - ERR
 
-echo "✅ Update VPS Guard Bot selesai! Cek status: systemctl status vps-guard"
+CURRENT_STAGE="Verifikasi kesehatan service setelah restart"
+echo "=== [5/5] Verifikasi bot menyala normal (tunggu 3 detik)... ==="
+sleep 3
+if ! systemctl is-active --quiet vps-guard; then
+    echo "[ERROR] Service vps-guard GAGAL menyala setelah restart!"
+    JLOG=$(journalctl -u vps-guard -n 20 --no-pager 2>/dev/null || true)
+    echo "$JLOG"
+    sname=$(get_server_name)
+    JLOG_ESC=$(printf '%s' "$JLOG" | tail -n 12 | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g' | head -c 1200)
+    send_tg "❌ <b>[${sname}] BOT GAGAL MENYALA SETELAH UPDATE (${NEW_VER})</b>
+<code>━━━━━━━━━━━━━━━━━━━━</code>
+• <b>Status Service:</b> <code>$(systemctl is-active vps-guard 2>/dev/null || echo failed)</code>
+• <b>Penyebab (journalctl):</b>
+<pre>${JLOG_ESC}</pre>"
+    trap - ERR
+    exit 1
+fi
+
+trap - ERR
+echo "✅ [$(date '+%Y-%m-%d %H:%M:%S')] Update VPS Guard Bot selesai! Versi: ${NEW_VER} | Status: active (running)"
+exit 0
+}

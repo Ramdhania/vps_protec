@@ -1,4 +1,4 @@
-# 🛡️ VPS Guard Telegram Bot v6.1 — Ultimate Multi-VPS Security Suite
+# 🛡️ VPS Guard Telegram Bot v6.2 — Ultimate Multi-VPS Security Suite
 
 Bot Telegram modern untuk memantau, mengamankan, dan mengontrol **banyak VPS Linux sekaligus hanya dari 1 bot Telegram**. Dirancang khusus sebagai benteng pertahanan berlapis terhadap pembobolan SSH, eksekusi jarak jauh *cloud agent* (`tat_agent` / `cloud-init`), *crypto miner* siluman, modifikasi *persistence* (`cron`/`systemd`/`sshd_config`), pemadaman paksa firewall/Fail2Ban, lonjakan traffic/DDoS, hingga *lockdown* darurat 1-klik.
 
@@ -119,6 +119,10 @@ Bot Telegram modern untuk memantau, mengamankan, dan mengontrol **banyak VPS Lin
 - **Auto-Update Bot (`/update`):** Toggle **ON/OFF** bebas Anda atur (`AUTO_UPDATE_BOT`). Saat ON, bot otomatis mengecek commit baru di GitHub secara berkala dan hanya melakukan update + restart jika ada pembaruan baru, tanpa menimpa `.env`, vault VPS, maupun whitelist. Tersedia juga tombol update manual dan perintah terminal `sudo vps-guard-update`.
 - **Backup & Auto-Backup Terenkripsi (`/backup`):** Membungkus seluruh konfigurasi bot, vault VPS, whitelist, baseline audit/port, dan aturan UFW ke file terenkripsi **Fernet** (`.vgbackup`) + **Recovery Key** tersembunyi (*spoiler*). Dilengkapi **toggle ON/OFF** serta pengaturan jadwal fleksibel **setiap berapa jam maupun hari** (hanya bisa diset saat ON; jika ON tetapi jadwal belum diset, maka otomatis dianggap OFF).
 
+### 🚨 1.15b Notifikasi Error Otomatis untuk Semua Proses (`v6.2`)
+- **Fungsi:** Mencegah bot diam/"bengong" tanpa penjelasan saat ada proses yang gagal.
+- **Penjelasan:** Setiap perintah, tombol, input, background monitor, proses `vps-guard-update` / `/update`, hingga crash startup dibungkus pelapor error otomatis yang mengirim kartu **`❌ [Nama VPS] PROSES GAGAL`** lengkap dengan nama proses, tipe error, penyebab, dan cuplikan detail log/trace langsung ke Telegram (dilengkapi fallback *plain-text* jika HTML ditolak Telegram). `update.sh` juga memverifikasi status aktif `vps-guard` 3 detik setelah restart.
+
 ### 📅 1.16 Laporan Harian Multi-VPS, Alert Akses Bot Asing & Menu Slash `/` Otomatis
 - **Laporan Harian Multi-VPS:** Dikirim otomatis tiap pagi (`DAILY_REPORT_HOUR=8`) berisi ringkasan seluruh server (status online/offline, Cloud Guard badge, CPU, RAM, Disk, Uptime, dan total IP diblokir 24 jam).
 - **Alert Akses Bot Asing:** Jika akun Telegram selain `ADMIN_CHAT_ID` mengechat atau mengklik tombol bot, akses langsung ditolak dan bot melapor ke Anda (User ID, nama, username, dan aksinya).
@@ -171,7 +175,7 @@ Installer otomatis memasang `fail2ban`, `ufw`, `unattended-upgrades`, `vps-secur
 2. **`ADMIN_CHAT_ID`** dari `@userinfobot`
 3. **Password Bot Terminal** (minimal 6 karakter — ketikan disembunyikan; kosongkan jika ingin menonaktifkan terminal)
 
-**Verifikasi:** Jalankan `sudo systemctl status vps-guard` dan `sudo systemctl list-timers vps-security-guard.timer`. Jika aktif, Dashboard **`v6.1`** langsung masuk di Telegram Anda.
+**Verifikasi:** Jalankan `sudo systemctl status vps-guard` dan `sudo systemctl list-timers vps-security-guard.timer`. Jika aktif, Dashboard **`v6.2`** langsung masuk di Telegram Anda.
 
 ---
 

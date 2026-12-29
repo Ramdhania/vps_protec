@@ -26,8 +26,9 @@ if [ -d "${SRC_DIR}/.git" ]; then
 fi
 
 if [ -f "${SRC_DIR}/scripts/update.sh" ]; then
-    cp "${SRC_DIR}/scripts/update.sh" "${INSTALL_DIR}/update.sh"
-    chmod 755 "${INSTALL_DIR}/update.sh"
+    cp "${SRC_DIR}/scripts/update.sh" "${INSTALL_DIR}/update.sh.vgnew"
+    chmod 755 "${INSTALL_DIR}/update.sh.vgnew"
+    mv -f "${INSTALL_DIR}/update.sh.vgnew" "${INSTALL_DIR}/update.sh"
     ln -sf "${INSTALL_DIR}/update.sh" /usr/local/bin/vps-guard-update
 fi
 
@@ -152,7 +153,7 @@ systemctl enable vps-guard
 systemctl restart vps-guard
 
 echo ""
-echo "✅ Instalasi / Upgrade VPS Guard Bot v6.1 selesai!"
+echo "✅ Instalasi / Upgrade VPS Guard Bot v6.2 selesai!"
 echo "Cek status bot     : systemctl status vps-guard"
 echo "Cek timer 5 menit  : systemctl list-timers vps-security-guard.timer"
 echo "Cek log bot        : journalctl -u vps-guard -f"
