@@ -1,0 +1,15 @@
+[Unit]
+Description=VPS Guard Telegram Bot v4 (Multi-VPS)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/opt/vps-guard
+ExecStart=/opt/vps-guard/venv/bin/python /opt/vps-guard/vps_guard.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
